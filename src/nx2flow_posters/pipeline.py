@@ -1,0 +1,1307 @@
+"""Scan games, download artwork and metadata, and write everything nx2-flow needs offline."""
+
+from __future__ import annotations
+
+import re
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from . import APP_NAME, __version__
+from .gametdb import (
+    GameTDB,
+    TdbGame,
+    load_gametdb,
+    match_keys,
+    regions_for,
+    write_names_file,
+)
+from .http import HttpClient, NetworkError
+from .images import (
+    ImageProblem,
+    compose_wrap,
+    ensure_compatible_image,
+    front_from_wrap,
+    looks_like_image,
+    make_background,
+    make_front,
+    make_icon,
+    make_square_png,
+)
+from .nx2flow import (
+    Layout,
+    atomic_write_bytes,
+    atomic_write_text,
+    folder_icon_name,
+    parse_settings,
+    read_settings,
+    settings_text,
+    update_cfg_lines,
+    window_safe_filename,
+)
+from .scanner import Game, scan_games
+from .sgdb import SgdbError, SgdbImage, SteamGridDB
+
+ART_KINDS = ("wrap", "front", "icon", "background")
+SKIP_CHOICES = ("wrap", "front", "icon", "background", "metadata", "folder-pictures")
+PICTURE_EXTS = (".jpg", ".jpeg", ".png")
+MENU_PICTURE_EXTS = (".jpg", ".png", ".gif", ".jpeg")
+_SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9]{1,16}$")
+_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+class Reporter:
+    """Thread-safe console reporting; tests can use quiet=True and inspect lists."""
+
+    def __init__(self, *, quiet: bool = False, verbose: bool = False, stdout: Any = None, stderr: Any = None) -> None:
+        self.quiet = quiet
+        self.verbose = verbose
+        self.stdout = stdout or sys.stdout
+        self.stderr = stderr or sys.stderr
+        self.messages: list[str] = []
+        self.warnings: list[str] = []
+        self.errors: list[str] = []
+        self._lock = threading.Lock()
+
+    def _say(self, text: str) -> None:
+        with self._lock:
+            self.messages.append(text)
+            if not self.quiet:
+                print(text, file=self.stdout, flush=True)
+
+    def info(self, text: str) -> None:
+        self._say(text)
+
+    def always(self, text: str) -> None:
+        self._say(text)
+
+    def detail(self, text: str) -> None:
+        if self.verbose:
+            self._say(text)
+
+    def warn(self, text: str) -> None:
+        with self._lock:
+            self.warnings.append(text)
+            if not self.quiet:
+                print(f"warning: {text}", file=self.stderr, flush=True)
+
+    def error(self, text: str) -> None:
+        with self._lock:
+            self.errors.append(text)
+            print(f"error: {text}", file=self.stderr, flush=True)
+
+
+@dataclass
+class Options:
+    layout: Layout
+    cache_dir: Path
+    sgdb_key: str = ""
+    backgrounds: int = 1
+    quality: str = "high"
+    region: str = "auto"
+    skip: set[str] = field(default_factory=set)
+    force: bool = False
+    refresh_gametdb: bool = False
+    offline: bool = False
+    assign: dict[str, str] = field(default_factory=dict)
+    rematch_ids: bool = False
+    update_info_txt: bool = False
+    nsp_facts: bool = True
+    folder_pictures: bool = True
+    offline_menu_cfg: bool = False
+    jobs: int = 4
+    quiet: bool = False
+    verbose: bool = False
+
+
+@dataclass
+class Target:
+    index: int
+    key: str  # 16-hex title id, or "noid:<n>"
+    title_id: str
+    art_id: str
+    title: str
+    titles: list[str]
+    games: list[Game]
+    primary: Game
+    code: str = ""
+    match_method: str = ""  # assigned, ids.txt, gametdb-name, ""
+    persist_code: bool = False
+
+    @property
+    def has_id(self) -> bool:
+        return bool(_ID_RE.match(self.title_id))
+
+
+@dataclass
+class TargetResult:
+    target: Target
+    art: dict[str, Any]
+    errors: list[str] = field(default_factory=list)
+    sgdb_game_id: int | None = None
+    gametdb: TdbGame | None = None
+
+
+@dataclass
+class RunReport:
+    games_found: int = 0
+    targets: int = 0
+    matched: int = 0
+    unmatched: list[str] = field(default_factory=list)
+    art_downloaded: int = 0
+    art_kept: int = 0
+    art_failed: int = 0
+    metadata_written: int = 0
+    info_updated: int = 0
+    nsp_facts_written: int = 0
+    folder_pictures_written: int = 0
+    results: list[TargetResult] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Small path helpers
+
+
+def _rel(layout: Layout, path: Path) -> str:
+    try:
+        return path.relative_to(layout.data_dir).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _picture_files(folder: Path, exts: Iterable[str] = PICTURE_EXTS) -> list[Path]:
+    exts_tuple = tuple(exts)
+    if not folder.is_dir():
+        return []
+    try:
+        found = [
+            entry for entry in folder.iterdir()
+            if entry.is_file() and entry.name.lower().endswith(exts_tuple) and not entry.name.startswith(".")
+        ]
+    except OSError:
+        return []
+    return sorted(found, key=lambda p: p.name.lower())
+
+
+def _first_existing_bases(bases: Iterable[Path], exts: Iterable[str] = PICTURE_EXTS) -> Path | None:
+    ext_list = tuple(exts)
+    for base in bases:
+        for ext in ext_list:
+            candidate = Path(str(base) + ext)
+            try:
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    return candidate
+            except OSError:
+                continue
+    return None
+
+
+def _cover_bases(layout: Layout, target: Target, *, full: bool) -> list[Path]:
+    folder = layout.data_dir / "covers" / ("full" if full else "")
+    if full:
+        folder = layout.data_dir / "covers" / "full"
+    names: list[str] = [target.art_id, target.art_id.upper()]
+    if target.code:
+        names.extend([target.code, target.code.upper(), target.code.lower()])
+    out: list[Path] = []
+    for name in names:
+        candidate = folder / name
+        if candidate not in out:
+            out.append(candidate)
+    return out
+
+
+def _remove_other_pictures(bases: Iterable[Path], keep: Path, exts: Iterable[str] = PICTURE_EXTS) -> None:
+    keep_resolved = keep.resolve() if keep.exists() else keep
+    for base in bases:
+        for ext in tuple(exts):
+            candidate = Path(str(base) + ext)
+            try:
+                if candidate == keep or (candidate.exists() and candidate.resolve() == Path(str(keep_resolved))):
+                    continue
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+
+def _read_bytes(path: Path) -> bytes | None:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return data or None
+
+
+# ---------------------------------------------------------------------------
+# Target construction
+
+
+def _target_priority(game: Game) -> tuple[int, int, int]:
+    form_order = {"folder": 0, "nup": 1, "nsp": 2, "xci": 3}.get(game.form, 9)
+    # A game that told its own title/publisher beats a bare archive name.
+    informative = 0 if (game.own_title or game.publisher or game.version) else 1
+    return form_order, informative, 0
+
+
+def _build_targets(games: list[Game], existing_ids: dict[str, str], options: Options, db: GameTDB) -> tuple[list[Target], dict[str, str], dict[str, str]]:
+    """Group games by title id, assign GameTDB codes. Returns targets and id-map updates."""
+    id_assign: dict[str, str] = {}
+    title_assign: list[tuple[set[str], str]] = []
+    for raw_key, raw_code in options.assign.items():
+        key = raw_key.strip()
+        code = raw_code.strip().upper()
+        if not _SAFE_CODE_RE.match(code):
+            continue
+        if _ID_RE.match(key.lower()):
+            id_assign[key.lower()] = code
+        else:
+            title_assign.append((set(match_keys(key)), code))
+
+    groups: dict[str, list[Game]] = {}
+    for index, game in enumerate(games):
+        key = game.title_id if game.has_id else f"noid:{index}"
+        groups.setdefault(key, []).append(game)
+
+    used_art_ids: set[str] = set()
+    targets: list[Target] = []
+    id_updates: dict[str, str] = {}
+    key_for_id: dict[str, str] = {}
+
+    for order, (key, members) in enumerate(groups.items()):
+        ordered = sorted(members, key=_target_priority)
+        primary = ordered[0]
+        title_id = primary.title_id if primary.has_id else ""
+        title = primary.title or primary.own_title or primary.file_title or title_id or "Unknown game"
+        titles: list[str] = []
+        for candidate in [title, primary.own_title, *(g.title for g in ordered), *(g.own_title for g in ordered), *(g.file_title for g in ordered)]:
+            candidate = (candidate or "").strip()
+            if candidate and candidate not in titles:
+                titles.append(candidate)
+
+        if title_id:
+            art_id = title_id
+        else:
+            base = window_safe_filename(title)[:80].rstrip(" .") or "game"
+            art_id = base
+            suffix = 2
+            while art_id.lower() in used_art_ids:
+                art_id = f"{base}-{suffix}"
+                suffix += 1
+        used_art_ids.add(art_id.lower())
+
+        # Code resolution.
+        code = ""
+        method = ""
+        persist = False
+        existing = existing_ids.get(title_id.lower(), "") if title_id else ""
+        assigned = id_assign.get(title_id.lower(), "") if title_id else ""
+        matched = ""
+        for candidate in titles:
+            matched = db.match_title(candidate)
+            if matched:
+                break
+
+        if assigned:
+            code, method, persist = assigned, "assigned", True
+        elif existing and not options.rematch_ids:
+            code, method = existing.upper(), "ids.txt"
+        elif matched:
+            code, method, persist = matched, "gametdb-name", bool(title_id)
+            # In --rematch-ids mode an existing manual mapping that still
+            # matches nothing is kept; a fresh exact match replaces it.
+        elif existing:
+            code, method = existing.upper(), "ids.txt"
+        else:
+            for keys, assigned_code in title_assign:
+                if any(keys & set(match_keys(candidate)) for candidate in titles):
+                    code, method = assigned_code, "assigned"
+                    break
+
+        if title_id and persist and code:
+            id_updates[title_id.lower()] = code
+        if title_id and code:
+            key_for_id[title_id.lower()] = key
+
+        targets.append(Target(
+            index=order,
+            key=key,
+            title_id=title_id,
+            art_id=art_id,
+            title=title,
+            titles=titles,
+            games=ordered,
+            primary=primary,
+            code=code,
+            match_method=method,
+            persist_code=persist,
+        ))
+
+    # Existing id lines as given (so working files with uppercase keys stay).
+    return targets, id_updates, key_for_id
+
+
+# ---------------------------------------------------------------------------
+# SteamGridDB runtime (shared fatal-error state)
+
+
+class SgdbRuntime:
+    def __init__(self, client: SteamGridDB | None, reporter: Reporter) -> None:
+        self.client = client
+        self.reporter = reporter
+        self._lock = threading.Lock()
+        self.fatal: str = ""
+
+    def mark_fatal(self, message: str) -> None:
+        with self._lock:
+            if not self.fatal:
+                self.fatal = message
+                self.reporter.warn(message + " (continuing without SteamGridDB)")
+
+    def check(self) -> SteamGridDB | None:
+        with self._lock:
+            if self.fatal:
+                return None
+        return self.client
+
+
+@dataclass
+class SgdbBundle:
+    game_id: int | None = None
+    cover: SgdbImage | None = None
+    square: SgdbImage | None = None
+    icon: SgdbImage | None = None
+    logo: SgdbImage | None = None
+    heroes: list[SgdbImage] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Per-target work
+
+
+@dataclass
+class _Context:
+    options: Options
+    layout: Layout
+    db: GameTDB
+    http: HttpClient
+    reporter: Reporter
+    sgdb: SgdbRuntime
+
+    @property
+    def data_dir(self) -> Path:
+        return self.layout.data_dir
+
+
+_TDB_KINDS: dict[str, dict[str, list[str]]] = {
+    "wrap": {
+        "high": ["coverfullHQ", "coverfullM", "coverfull"],
+        "medium": ["coverfullM", "coverfull"],
+        "low": ["coverfull"],
+    },
+    "front": {
+        "high": ["coverHQ", "coverM", "cover"],
+        "medium": ["coverM", "cover"],
+        "low": ["cover"],
+    },
+}
+
+
+def fetch_gametdb_art(ctx: _Context, code: str, kind: str) -> tuple[bytes | None, str]:
+    """Try GameTDB's art folders for a code. Returns (image bytes, error text)."""
+    if not code:
+        return None, ""
+    quality = ctx.options.quality if ctx.options.quality in _TDB_KINDS[kind] else "high"
+    kinds = _TDB_KINDS[kind][quality]
+    regions = regions_for(code, ctx.options.region)
+    extensions = ("jpg", "png")  # Switch and 3DS art is JPEG; try PNG too.
+    last_error = ""
+    for folder in kinds:
+        for region in regions:
+            for ext in extensions:
+                url = f"https://art.gametdb.com/switch/{folder}/{region}/{code}.{ext}"
+                try:
+                    response = ctx.http.get(url, max_bytes=24 * 1024 * 1024)
+                except NetworkError as exc:
+                    return None, str(exc)
+                if response.status == 200 and len(response.body) > 1000 and looks_like_image(response.body):
+                    return response.body, ""
+                if response.status not in (403, 404, 410) and response.status >= 500:
+                    last_error = f"GameTDB answered HTTP {response.status}"
+    return None, last_error
+
+
+def _sgdb_bundle(ctx: _Context, target: Target, needed: set[str]) -> SgdbBundle:
+    """Pick one SteamGridDB game for this target and fetch the needed image lists."""
+    if not needed:
+        return SgdbBundle()
+    client = ctx.sgdb.check()
+    if client is None:
+        return SgdbBundle()
+    try:
+        candidates = client.candidate_ids(target.titles)
+    except SgdbError as exc:
+        _note_sgdb_error(ctx, exc)
+        return SgdbBundle()
+    for game_id in candidates:
+        if ctx.sgdb.check() is None:
+            return SgdbBundle()
+        bundle = SgdbBundle(game_id=game_id)
+        try:
+            if "cover" in needed or "hero" in needed or "logo" in needed:
+                if "cover" in needed:
+                    covers = client.images(game_id, "cover")
+                    bundle.cover = covers[0] if covers else client.any_grid(game_id)
+                if "logo" in needed:
+                    logos = client.images(game_id, "logo")
+                    bundle.logo = logos[0] if logos else None
+                if "hero" in needed:
+                    bundle.heroes = client.images(game_id, "hero")
+            if "square" in needed or "icon" in needed:
+                squares = client.images(game_id, "square")
+                bundle.square = squares[0] if squares else None
+                if bundle.square is None:
+                    icons = client.images(game_id, "icon")
+                    bundle.icon = icons[0] if icons else None
+        except SgdbError as exc:
+            _note_sgdb_error(ctx, exc)
+            continue
+        useful = (
+            bundle.cover is not None
+            or bundle.square is not None
+            or bundle.icon is not None
+            or bool(bundle.heroes)
+        )
+        if useful:
+            return bundle
+    return SgdbBundle()
+
+
+def _note_sgdb_error(ctx: _Context, exc: SgdbError) -> None:
+    text = str(exc)
+    if "refused the API key" in text or "No SteamGridDB API key" in text:
+        ctx.sgdb.mark_fatal(text)
+    else:
+        ctx.reporter.detail(f"SteamGridDB: {text}")
+
+
+def _local_icon_bytes(games: Iterable[Game]) -> bytes | None:
+    # Prefer a folder's icon file over an icon embedded in a NUP.
+    for game in games:
+        if game.icon_path is not None:
+            data = _read_bytes(game.icon_path)
+            if data:
+                return data
+    for game in games:
+        if game.icon:
+            return game.icon
+    return None
+
+
+def _save_wrap_or_front(
+    ctx: _Context,
+    target: Target,
+    kind: str,
+    data: bytes,
+    bases: list[Path],
+    dest: Path,
+    art: dict[str, Any],
+) -> None:
+    try:
+        payload = ensure_compatible_image(data)
+        atomic_write_bytes(dest, payload)
+    except (ImageProblem, OSError) as exc:
+        art[kind] = {"status": "failed", "file": None, "error": str(exc)}
+        return
+    if ctx.options.force:
+        _remove_other_pictures(bases, dest)
+    art[kind] = {"status": "downloaded", "file": _rel(ctx.layout, dest), "error": None}
+
+
+def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
+    opts = ctx.options
+    art: dict[str, Any] = {}
+    skip = opts.skip
+    want_wrap = "wrap" not in skip
+    want_front = "front" not in skip
+    want_icon = "icon" not in skip and target.has_id
+    want_background = "background" not in skip and opts.backgrounds > 0 and bool(opts.sgdb_key) and not opts.offline
+
+    force = opts.force
+    wrap_bases = _cover_bases(ctx.layout, target, full=True)
+    front_bases = _cover_bases(ctx.layout, target, full=False)
+    wrap_dest = ctx.data_dir / "covers" / "full" / f"{target.art_id}.jpg"
+    front_dest = ctx.data_dir / "covers" / f"{target.art_id}.jpg"
+    icon_dest = ctx.data_dir / "cache" / f"{target.title_id}.jpg"
+    bg_dir = ctx.data_dir / "backgrounds" / target.art_id
+
+    existing_wrap = None if force else _first_existing_bases(wrap_bases)
+    existing_front = None if force else _first_existing_bases(front_bases)
+    existing_icon = None
+    if want_icon:
+        candidate = icon_dest
+        try:
+            existing_icon = candidate if (not force and candidate.is_file() and candidate.stat().st_size > 0) else None
+        except OSError:
+            existing_icon = None
+    bg_on_disk = _picture_files(bg_dir, MENU_PICTURE_EXTS)
+    existing_bg = [] if force else bg_on_disk
+
+    need_tdb_wrap = want_wrap and existing_wrap is None
+    need_tdb_front = want_front and existing_front is None
+    if not want_wrap:
+        art["wrap"] = {"status": "skipped", "file": None, "error": None}
+    if not want_front:
+        art["front"] = {"status": "skipped", "file": None, "error": None}
+    if "icon" in skip:
+        art["icon"] = {"status": "skipped", "file": None, "error": None}
+    elif not target.has_id:
+        art["icon"] = {"status": "skipped", "file": None, "error": "no title id (icons live in cache/<title id>.jpg)"}
+    if "background" in skip:
+        art["backgrounds"] = {"status": "skipped", "files": [], "error": None}
+
+    tdb_wrap: bytes | None = None
+    tdb_front: bytes | None = None
+    if need_tdb_wrap and target.code:
+        tdb_wrap, error = fetch_gametdb_art(ctx, target.code, "wrap")
+        if not tdb_wrap and error:
+            result.errors.append(f"GameTDB wrap: {error}")
+    if need_tdb_front and target.code:
+        tdb_front, error = fetch_gametdb_art(ctx, target.code, "front")
+        if not tdb_front and error:
+            result.errors.append(f"GameTDB cover: {error}")
+
+    # What, if anything, do we need SteamGridDB for?
+    local_icon = _local_icon_bytes(target.games) if (want_icon and existing_icon is None) else None
+    need_wrap_sgdb = want_wrap and existing_wrap is None and tdb_wrap is None
+    need_front_sgdb = want_front and existing_front is None and tdb_front is None
+    need_sgdb_icon = want_icon and existing_icon is None and local_icon is None
+    need_sgdb_bg = want_background and not existing_bg
+    needed: set[str] = set()
+    if need_wrap_sgdb or need_front_sgdb:
+        needed.add("cover")
+    if need_wrap_sgdb:
+        needed.update(("logo", "hero"))  # pieces of a composed case wrap
+    if need_sgdb_icon:
+        needed.update(("square", "icon"))
+    if need_sgdb_bg:
+        needed.add("hero")
+    bundle = _sgdb_bundle(ctx, target, needed) if needed and ctx.sgdb.check() is not None else SgdbBundle()
+    if bundle.game_id:
+        result.sgdb_game_id = bundle.game_id
+
+    cover_bytes: bytes | None = None
+    hero_bytes: bytes | None = None
+    logo_bytes: bytes | None = None
+
+    def load_sgdb() -> None:
+        nonlocal cover_bytes, hero_bytes, logo_bytes
+        if bundle.cover is not None and cover_bytes is None:
+            try:
+                cover_bytes = ctx.sgdb.client.download(bundle.cover.url)  # type: ignore[union-attr]
+            except SgdbError as exc:
+                _note_sgdb_error(ctx, exc)
+        if bundle.heroes and hero_bytes is None:
+            for hero in bundle.heroes[:3]:
+                try:
+                    hero_bytes = ctx.sgdb.client.download(hero.url)  # type: ignore[union-attr]
+                    break
+                except SgdbError as exc:
+                    _note_sgdb_error(ctx, exc)
+        if bundle.logo is not None and logo_bytes is None:
+            try:
+                logo_bytes = ctx.sgdb.client.download(bundle.logo.url)  # type: ignore[union-attr]
+            except SgdbError as exc:
+                _note_sgdb_error(ctx, exc)
+
+    if need_wrap_sgdb or need_front_sgdb:
+        load_sgdb()
+
+    # ---- Wrap -------------------------------------------------------------
+    wrap_bytes: bytes | None = None
+    if want_wrap:
+        if existing_wrap is not None:
+            art["wrap"] = {"status": "existing", "file": _rel(ctx.layout, existing_wrap), "error": None}
+        else:
+            if tdb_wrap is not None:
+                wrap_bytes = tdb_wrap
+            elif cover_bytes is not None:
+                try:
+                    wrap_bytes = compose_wrap(cover_bytes, hero=hero_bytes, logo=logo_bytes, title=target.title)
+                except ImageProblem as exc:
+                    result.errors.append(f"compose wrap: {exc}")
+            if wrap_bytes is not None:
+                _save_wrap_or_front(ctx, target, "wrap", wrap_bytes, wrap_bases, wrap_dest, art)
+            else:
+                art["wrap"] = {"status": "missing", "file": None, "error": None}
+
+    # ---- Front ------------------------------------------------------------
+    front_bytes: bytes | None = None
+    front_file: Path | None = None
+    if want_front:
+        if existing_front is not None:
+            front_file = existing_front
+            art["front"] = {"status": "existing", "file": _rel(ctx.layout, existing_front), "error": None}
+        else:
+            if tdb_front is not None:
+                front_bytes = tdb_front
+            elif cover_bytes is not None:
+                try:
+                    front_bytes = make_front(cover_bytes)
+                except ImageProblem as exc:
+                    result.errors.append(f"make front: {exc}")
+            if front_bytes is None and wrap_bytes is not None:
+                try:
+                    front_bytes = front_from_wrap(wrap_bytes)
+                except ImageProblem:
+                    front_bytes = None
+            if front_bytes is None and existing_wrap is not None:
+                try:
+                    front_bytes = front_from_wrap(existing_wrap)
+                except ImageProblem:
+                    front_bytes = None
+            if front_bytes is not None:
+                _save_wrap_or_front(ctx, target, "front", front_bytes, front_bases, front_dest, art)
+                if art.get("front", {}).get("status") == "downloaded":
+                    front_file = front_dest
+            else:
+                art["front"] = {"status": "missing", "file": None, "error": None}
+
+    # If wrap is being composed and we had not loaded cover yet (cover only
+    # needed for wrap): the block above already loaded it. If front needed it
+    # too, both were included in `needed`.
+
+    # ---- Icon -------------------------------------------------------------
+    if want_icon and existing_icon is None and art.get("icon", {}).get("status") != "skipped":
+        icon_source: bytes | str | None = local_icon
+        if icon_source is None:
+            src = bundle.square or bundle.icon
+            if src is not None:
+                try:
+                    icon_source = ctx.sgdb.client.download(src.url)  # type: ignore[union-attr]
+                except SgdbError as exc:
+                    _note_sgdb_error(ctx, exc)
+        if icon_source is None:
+            # Fall back to the front cover (new download, SGDB cover, or file on disk).
+            if front_bytes is not None:
+                icon_source = front_bytes
+            elif cover_bytes is not None:
+                icon_source = cover_bytes
+            elif front_file is not None:
+                icon_source = str(front_file)
+            elif existing_front is not None:
+                icon_source = str(existing_front)
+            elif wrap_bytes is not None:
+                try:
+                    icon_source = front_from_wrap(wrap_bytes)
+                except ImageProblem:
+                    icon_source = None
+            elif existing_wrap is not None:
+                try:
+                    icon_source = front_from_wrap(existing_wrap)
+                except ImageProblem:
+                    icon_source = None
+        if icon_source is not None:
+            try:
+                icon_bytes = make_icon(icon_source)
+                atomic_write_bytes(icon_dest, icon_bytes)
+                art["icon"] = {"status": "downloaded", "file": _rel(ctx.layout, icon_dest), "error": None}
+            except (ImageProblem, OSError) as exc:
+                art["icon"] = {"status": "failed", "file": None, "error": str(exc)}
+        else:
+            art["icon"] = {"status": "missing", "file": None, "error": None}
+    elif want_icon and existing_icon is not None:
+        art["icon"] = {"status": "existing", "file": _rel(ctx.layout, existing_icon), "error": None}
+
+    # ---- Backgrounds ------------------------------------------------------
+    if want_background:
+        if existing_bg:
+            art["backgrounds"] = {
+                "status": "existing",
+                "files": [_rel(ctx.layout, path) for path in existing_bg],
+                "error": None,
+            }
+        else:
+            heroes = bundle.heroes
+            saved: list[Path] = []
+            last_error = ""
+            if heroes and ctx.sgdb.check() is not None:
+                for hero in heroes[: opts.backgrounds + 2]:
+                    if len(saved) >= opts.backgrounds:
+                        break
+                    try:
+                        raw = ctx.sgdb.client.download(hero.url)  # type: ignore[union-attr]
+                        payload = make_background(raw)
+                        dest = bg_dir / f"sgdb-{hero.id}.jpg"
+                        atomic_write_bytes(dest, payload)
+                        saved.append(dest)
+                    except (SgdbError, ImageProblem, OSError) as exc:
+                        last_error = str(exc)
+                        if isinstance(exc, SgdbError):
+                            _note_sgdb_error(ctx, exc)
+                        continue
+            if saved:
+                if force and bg_dir.is_dir():
+                    keep = {path.name for path in saved}
+                    for old in bg_dir.glob("sgdb-*"):
+                        if old.is_file() and old.name not in keep:
+                            try:
+                                old.unlink()
+                            except OSError:
+                                pass
+                art["backgrounds"] = {
+                    "status": "downloaded",
+                    "files": [_rel(ctx.layout, path) for path in saved],
+                    "error": None,
+                }
+            else:
+                art["backgrounds"] = {
+                    "status": "missing" if not last_error else "failed",
+                    "files": [],
+                    "error": last_error or None,
+                }
+    elif "backgrounds" not in art:
+        if bg_on_disk and "background" not in skip:
+            # Offline run, no key or backgrounds disabled: existing artwork is left untouched and reported.
+            art["backgrounds"] = {
+                "status": "existing",
+                "files": [_rel(ctx.layout, path) for path in bg_on_disk],
+                "error": None,
+            }
+        elif opts.offline and "background" not in skip:
+            art["backgrounds"] = {"status": "skipped", "files": [], "error": "offline mode"}
+        elif not opts.sgdb_key and "background" not in skip:
+            art["backgrounds"] = {"status": "skipped", "files": [], "error": "no SteamGridDB API key"}
+        else:
+            art["backgrounds"] = {"status": "skipped", "files": [], "error": None}
+
+    result.art = art
+
+
+def _process_target(ctx: _Context, target: Target) -> TargetResult:
+    result = TargetResult(target=target, art={}, gametdb=ctx.db.get(target.code) if target.code else None)
+    try:
+        _process_art(ctx, target, result)
+    except Exception as exc:  # Keep one bad game from stopping the batch.
+        result.errors.append(f"unexpected error: {exc}")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Metadata and info.txt
+
+
+def _local_record(target: Target) -> dict[str, Any]:
+    primary = target.primary
+    publisher = primary.publisher or next((g.publisher for g in target.games if g.publisher), "")
+    version = primary.version or next((g.version for g in target.games if g.version), "")
+    return {
+        "title": target.title,
+        "publisher": publisher,
+        "version": version,
+        "sources": [
+            {
+                "path": game.card_path,
+                "form": game.form,
+                "title": game.title,
+                "publisher": game.publisher,
+                "version": game.version,
+                "size": game.size,
+                "parts": len(game.parts) if game.parts else None,
+                "error": game.error or None,
+                "note": game.note or None,
+            }
+            for game in target.games
+        ],
+    }
+
+
+def _full_record(result: TargetResult, generated_at: str) -> dict[str, Any]:
+    target = result.target
+    local = _local_record(target)
+    tdb = result.gametdb
+    return {
+        "schema": 1,
+        "generated_by": f"{APP_NAME} {__version__}",
+        "generated_at": generated_at,
+        "key": target.art_id,
+        "title_id": target.title_id or None,
+        "title": tdb.title if tdb is not None else local["title"],
+        "local_title": local["title"],
+        "publisher": local["publisher"] or (tdb.publisher if tdb else ""),
+        "developer": tdb.developer if tdb else "",
+        "version": local["version"],
+        "genres": tdb.genres if tdb else [],
+        "release_date": tdb.release_date if tdb else "",
+        "gametdb_code": target.code or None,
+        "gametdb_match": target.match_method or None,
+        "gametdb": tdb.metadata() if tdb is not None else None,
+        "art": result.art,
+        "sources": local["sources"],
+        "errors": result.errors,
+    }
+
+
+def _write_metadata(ctx: _Context, results: list[TargetResult]) -> int:
+    opts = ctx.options
+    if "metadata" in opts.skip:
+        return 0
+    meta_dir = ctx.data_dir / "metadata"
+    generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    used_files: set[str] = set()
+    summaries: list[dict[str, Any]] = []
+
+    for result in sorted(results, key=lambda r: (r.target.title.lower(), r.target.art_id)):
+        target = result.target
+        stem = window_safe_filename(target.art_id)
+        filename = f"{stem}.json"
+        counter = 2
+        while filename.lower() in used_files:
+            filename = f"{stem}-{counter}.json"
+            counter += 1
+        used_files.add(filename.lower())
+
+        record = _full_record(result, generated_at)
+        record["metadata_file"] = f"metadata/{filename}"
+        try:
+            atomic_write_text(meta_dir / filename, _json_text(record))
+        except OSError as exc:
+            ctx.reporter.warn(f"could not write metadata for {target.title}: {exc}")
+            continue
+
+        art = result.art
+        summaries.append({
+            "key": target.art_id,
+            "title_id": target.title_id or None,
+            "title": record["title"],
+            "publisher": record["publisher"],
+            "developer": record["developer"],
+            "release_date": record["release_date"],
+            "genres": record["genres"],
+            "gametdb_code": target.code or None,
+            "gametdb_match": target.match_method or None,
+            "art": {
+                "wrap": bool((art.get("wrap") or {}).get("file")),
+                "front": bool((art.get("front") or {}).get("file")),
+                "icon": bool((art.get("icon") or {}).get("file")),
+                "backgrounds": len((art.get("backgrounds") or {}).get("files") or []),
+            },
+            "file": f"metadata/{filename}",
+        })
+
+    index = {
+        "schema": 1,
+        "generated_by": f"{APP_NAME} {__version__}",
+        "generated_at": generated_at,
+        "gametdb_version": ctx.db.version,
+        "game_count": len(summaries),
+        "games": summaries,
+    }
+    try:
+        atomic_write_text(meta_dir / "index.json", _json_text(index))
+    except OSError as exc:
+        ctx.reporter.warn(f"could not write metadata/index.json: {exc}")
+        return 0
+    return len(summaries)
+
+
+def _json_text(value: Any) -> str:
+    import json
+
+    return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+
+
+def _update_info_txt(game: Game, title_id: str, code: str, db: GameTDB) -> bool:
+    """Fill missing title/publisher (and title_id) in a game folder's info.txt."""
+    if game.form != "folder":
+        return False
+    tdb = db.get(code)
+    if tdb is None:
+        return False
+    info_path = game.host_path / "info.txt"
+    try:
+        original = info_path.read_text(encoding="utf-8", errors="replace") if info_path.is_file() else ""
+    except OSError:
+        return False
+    values = parse_settings(original)
+    wanted: dict[str, str] = {}
+    if title_id and not values.get("title_id"):
+        wanted["title_id"] = title_id
+    if tdb.title and not values.get("title"):
+        wanted["title"] = tdb.title
+    if tdb.publisher and not values.get("publisher"):
+        wanted["publisher"] = tdb.publisher
+    if not wanted:
+        return False
+    try:
+        return update_cfg_lines(info_path, wanted)
+    except OSError:
+        return False
+
+
+def _write_nsp_facts(ctx: _Context, results: list[TargetResult]) -> int:
+    """Give the menu clean titles/publishers for NSPs without needing console keys.
+
+    nx2-flow reads ``cache/<title id>.nspfacts`` (lines of key=value). If its
+    ``size`` matches the NSP's size, the menu uses the values without trying
+    to open the encrypted NSP. Existing console-extracted facts are preserved;
+    only missing fields are filled in.
+    """
+    opts = ctx.options
+    if not opts.nsp_facts or "metadata" in opts.skip:
+        return 0
+    written = 0
+    cache_dir = ctx.data_dir / "cache"
+    for result in results:
+        target = result.target
+        tdb = result.gametdb or (ctx.db.get(target.code) if target.code else None)
+        if tdb is None or not target.has_id:
+            continue
+        for game in target.games:
+            if game.form != "nsp" or not game.has_id:
+                continue
+            facts_path = cache_dir / f"{game.title_id}.nspfacts"
+            current = read_settings(facts_path) if facts_path.is_file() else {}
+            if current.get("size") == str(game.size) and game.size > 0:
+                # Keep what the console extracted (bits/aspace/real version);
+                # just fill fields that are empty.
+                wanted: dict[str, str] = {}
+                if tdb.title and not current.get("title"):
+                    wanted["title"] = tdb.title
+                if tdb.publisher and not current.get("publisher"):
+                    wanted["publisher"] = tdb.publisher
+                if wanted:
+                    try:
+                        if update_cfg_lines(facts_path, wanted):
+                            written += 1
+                    except OSError:
+                        pass
+                continue
+            facts: dict[str, str] = {}
+            if game.size > 0:
+                facts["size"] = str(game.size)
+            if tdb.title:
+                facts["title"] = tdb.title
+            if tdb.publisher:
+                facts["publisher"] = tdb.publisher
+            if not facts:
+                continue
+            try:
+                atomic_write_text(facts_path, settings_text(facts))
+                written += 1
+            except OSError as exc:
+                ctx.reporter.warn(f"could not write {facts_path.name}: {exc}")
+    return written
+
+
+# ---------------------------------------------------------------------------
+# Folder pictures (views.txt)
+
+
+def parse_view_folders(text: str) -> list[tuple[str, list[str]]]:
+    """Folder names and their member card paths from nx2-flow's views.txt."""
+    folders: list[tuple[str, list[str]]] = []
+    current: list[str] | None = None
+    for raw in text.splitlines():
+        line = raw[:-1] if raw.endswith("\r") else raw
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if parts[0] == "view":
+            current = None
+        elif parts[0] == "folder" and len(parts) >= 2:
+            folders.append((parts[1], []))
+            current = folders[-1][1]
+        elif parts[0] == "in" and len(parts) >= 2 and current is not None:
+            current.append(parts[1])
+    return folders
+
+
+def _write_folder_pictures(ctx: _Context, targets: list[Target]) -> int:
+    opts = ctx.options
+    if "folder-pictures" in opts.skip or not opts.folder_pictures:
+        return 0
+    views = ctx.data_dir / "views.txt"
+    if not views.is_file():
+        return 0
+    try:
+        text = views.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    folders = parse_view_folders(text)
+    if not folders:
+        return 0
+    card_map: dict[str, Target] = {}
+    for target in targets:
+        for game in target.games:
+            card_map[game.card_path] = target
+            if "#" in game.card_path:
+                card_map.setdefault(game.card_path.split("#", 1)[0], target)
+
+    pictures_dir = ctx.data_dir / "folders"
+    written = 0
+    for name, members in folders:
+        base = pictures_dir / folder_icon_name(name)
+        png_path = Path(str(base) + ".png")
+        jpg_path = Path(str(base) + ".jpg")
+        if not opts.force and (png_path.is_file() or jpg_path.is_file()):
+            continue
+        source: bytes | None = None
+        for member in members:
+            target = card_map.get(member) or card_map.get(member.split("#", 1)[0])
+            if target is None:
+                continue
+            candidates: list[Path] = []
+            if target.has_id:
+                candidates.append(ctx.data_dir / "cache" / f"{target.title_id}.jpg")
+            existing_front = _first_existing_bases(_cover_bases(ctx.layout, target, full=False))
+            if existing_front is not None:
+                candidates.append(existing_front)
+            existing_wrap = _first_existing_bases(_cover_bases(ctx.layout, target, full=True))
+            if existing_wrap is not None:
+                candidates.append(existing_wrap)
+            for candidate in candidates:
+                try:
+                    if candidate.is_file() and candidate.stat().st_size > 0:
+                        source = candidate.read_bytes()
+                        break
+                except OSError:
+                    continue
+            if source is not None:
+                break
+        if source is None:
+            ctx.reporter.detail(f"folder picture for '{name}': no member has artwork yet")
+            continue
+        try:
+            png = make_square_png(source)
+            atomic_write_bytes(png_path, png)
+            if opts.force:
+                try:
+                    jpg_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            written += 1
+            ctx.reporter.detail(f"folder picture: {name} -> folders/{png_path.name}")
+        except (ImageProblem, OSError) as exc:
+            ctx.reporter.warn(f"could not make folder picture for '{name}': {exc}")
+    return written
+
+
+# ---------------------------------------------------------------------------
+# Reporting helpers
+
+
+def _status_summary(result: TargetResult) -> str:
+    parts: list[str] = []
+    for kind, label in (("wrap", "wrap"), ("front", "cover"), ("icon", "icon")):
+        entry = result.art.get(kind)
+        if not entry:
+            continue
+        status = entry.get("status")
+        if status == "downloaded":
+            parts.append(label)
+        elif status == "existing":
+            parts.append(f"{label} (kept)")
+        elif status in ("failed", "missing") and entry.get("error"):
+            parts.append(f"{label} FAILED")
+    bg = result.art.get("backgrounds")
+    if bg:
+        files = bg.get("files") or []
+        if bg.get("status") == "downloaded":
+            parts.append(f"{len(files)} background" + ("" if len(files) == 1 else "s"))
+        elif bg.get("status") == "existing":
+            parts.append(f"backgrounds (kept {len(files)})")
+        elif bg.get("status") == "failed":
+            parts.append("background FAILED")
+    if not parts:
+        if not result.target.code:
+            return "no GameTDB match"
+        return "no changes"
+    return ", ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+
+
+def run(options: Options, *, http: HttpClient | None = None, reporter: Reporter | None = None) -> RunReport:
+    """Run scan + download + metadata. Network and reporting are injectable for tests."""
+    layout = options.layout
+    report = RunReport()
+    reporter = reporter or Reporter(quiet=options.quiet, verbose=options.verbose)
+    if options.jobs < 1:
+        options.jobs = 1
+    if options.backgrounds < 1:
+        options.backgrounds = 0
+    if options.offline and options.sgdb_key:
+        reporter.detail("Offline mode: SteamGridDB backgrounds are skipped.")
+    if http is None:
+        http = HttpClient()
+
+    data_dir = layout.data_dir
+    covers_dir = data_dir / "covers"
+    full_dir = covers_dir / "full"
+    for folder in (data_dir, covers_dir, full_dir):
+        folder.mkdir(parents=True, exist_ok=True)
+    if "icon" not in options.skip:
+        (data_dir / "cache").mkdir(parents=True, exist_ok=True)
+    if "metadata" not in options.skip:
+        (data_dir / "metadata").mkdir(parents=True, exist_ok=True)
+
+    reporter.info(f"nx2-flow data: {data_dir}")
+    reporter.info(f"Games folder:  {layout.games_dir}")
+
+    # Existing GameTDB codes (manual corrections are kept unless --rematch-ids).
+    ids_path = covers_dir / "ids.txt"
+    existing_ids = {key.lower(): value.strip().upper() for key, value in read_settings(ids_path).items() if value.strip()}
+
+    db = load_gametdb(
+        options.cache_dir,
+        http if not options.offline else None,
+        refresh=options.refresh_gametdb and not options.offline,
+        offline=options.offline,
+        log=reporter.info,
+    )
+
+    names_changed = write_names_file(db, covers_dir / "gametdb-names.txt")
+    if names_changed:
+        reporter.detail(f"wrote {covers_dir / 'gametdb-names.txt'}")
+
+    games, scan_warnings = scan_games(layout)
+    report.games_found = len(games)
+    for warning in scan_warnings:
+        reporter.warn(warning)
+        report.warnings.append(warning)
+    if not games:
+        reporter.warn(f"no games found in {layout.games_dir}")
+        # Still produce an empty metadata index so the output is consistent.
+        _write_metadata(_Context(options, layout, db, http, reporter, SgdbRuntime(None, reporter)), [])
+        report.targets = 0
+        return report
+
+    targets, id_updates, _ = _build_targets(games, existing_ids, options, db)
+    report.targets = len(targets)
+    report.unmatched = [t.title for t in targets if not t.code]
+    matched = sum(1 for t in targets if t.code)
+    report.matched = matched
+    reporter.info(f"Found {len(games)} game entr{'y' if len(games) == 1 else 'ies'} in {len(targets)} title group{'s' if len(targets) != 1 else ''}; {matched} matched on GameTDB.")
+
+    sgdb_client: SteamGridDB | None = None
+    if options.sgdb_key and not options.offline:
+        sgdb_client = SteamGridDB(options.sgdb_key, http)
+    elif options.sgdb_key and options.offline:
+        reporter.detail("Offline run: SteamGridDB is not contacted.")
+    elif not options.sgdb_key and any(k not in options.skip for k in ("wrap", "front", "icon", "background")) and not options.offline:
+        reporter.detail("No SteamGridDB key: only GameTDB artwork is downloaded (no backgrounds or SGDB fallbacks).")
+
+    ctx = _Context(options, layout, db, http, reporter, SgdbRuntime(sgdb_client, reporter))
+    total = len(targets)
+    done = 0
+    results: list[TargetResult] = []
+
+    def log_result(result: TargetResult) -> None:
+        nonlocal done
+        done += 1
+        summary = _status_summary(result)
+        reporter.info(f"[{done}/{total}] {result.target.title}: {summary}")
+        for error in result.errors:
+            reporter.warn(f"{result.target.title}: {error}")
+        if options.verbose and result.target.code:
+            reporter.detail(f"    id={result.target.title_id or '-'} code={result.target.code} ({result.target.match_method})")
+
+    if options.jobs <= 1 or total <= 1:
+        for target in targets:
+            result = _process_target(ctx, target)
+            results.append(result)
+            log_result(result)
+    else:
+        with ThreadPoolExecutor(max_workers=min(options.jobs, total)) as pool:
+            futures = {pool.submit(_process_target, ctx, target): target for target in targets}
+            for future in as_completed(futures):
+                target = futures[future]
+                try:
+                    result = future.result()
+                except Exception as exc:  # pragma: no cover - _process_target catches
+                    result = TargetResult(target=target, art={}, errors=[f"unexpected error: {exc}"])
+                # Re-fetch the metadata object in case the worker skipped it.
+                if result.gametdb is None and target.code:
+                    result.gametdb = db.get(target.code)
+                results.append(result)
+                log_result(result)
+
+    results.sort(key=lambda r: r.target.index)
+    report.results = results
+    for result in results:
+        report.errors.extend(f"{result.target.title}: {e}" for e in result.errors)
+        for kind in ("wrap", "front", "icon"):
+            status = (result.art.get(kind) or {}).get("status")
+            if status == "downloaded":
+                report.art_downloaded += 1
+            elif status == "existing":
+                report.art_kept += 1
+            elif status == "failed":
+                report.art_failed += 1
+        bg = result.art.get("backgrounds") or {}
+        if bg.get("status") == "downloaded":
+            report.art_downloaded += len(bg.get("files") or [])
+        elif bg.get("status") == "existing":
+            report.art_kept += len(bg.get("files") or [])
+        elif bg.get("status") == "failed":
+            report.art_failed += 1
+
+    # ---- Write covers/ids.txt (manual keys preserved; new matches added). ----
+    if id_updates:
+        combined = dict(read_settings(ids_path))
+        # Drop case-variant duplicates of keys we are about to update.
+        for lower_id, code in id_updates.items():
+            for existing_key in list(combined):
+                if existing_key.lower() == lower_id and existing_key != lower_id:
+                    del combined[existing_key]
+            combined[lower_id] = code
+        new_text = settings_text(combined)
+        try:
+            current = ids_path.read_text(encoding="utf-8", errors="replace") if ids_path.is_file() else ""
+        except OSError:
+            current = ""
+        if new_text != current:
+            atomic_write_text(ids_path, new_text)
+            reporter.detail(f"wrote {ids_path}")
+
+    # ---- Optional: fill missing folder metadata in info.txt. ----
+    if options.update_info_txt:
+        updated = 0
+        for result in results:
+            if not result.target.code:
+                continue
+            for game in result.target.games:
+                if game.form == "folder" and _update_info_txt(game, result.target.title_id, result.target.code, db):
+                    updated += 1
+                    reporter.detail(f"updated info.txt: {game.host_path}")
+        report.info_updated = updated
+
+    # ---- Metadata JSON. ----
+    report.metadata_written = _write_metadata(ctx, results)
+
+    # ---- NSP facts the menu reads for title/publisher (no console keys needed). ----
+    report.nsp_facts_written = _write_nsp_facts(ctx, results)
+
+    # ---- Folder pictures for views.txt folders. ----
+    report.folder_pictures_written = _write_folder_pictures(ctx, targets)
+
+    # ---- Optional: make menu.cfg offline-only. ----
+    if options.offline_menu_cfg:
+        cfg_path = data_dir / "menu.cfg"
+        changed = update_cfg_lines(cfg_path, {
+            "cover_match": "off",
+            "backgrounds": "off",
+            "sgdb_key": None,
+        })
+        if changed:
+            reporter.info(f"Updated {cfg_path} for offline-only use (cover_match=off, backgrounds=off, sgdb_key removed).")
+
+    return report

@@ -1,0 +1,298 @@
+# nx2flow-posters
+
+An offline artwork and metadata preparation tool for [nx2-flow](https://github.com/Olmectron/nx2-flow) game libraries. It scans a folder of games, matches each game against GameTDB, downloads posters, icons, backgrounds and metadata, and lays them out exactly where nx2-flow reads them — so the console's views look complete without the console itself ever going online.
+
+It runs on **Windows, Linux and macOS** with Python 3.10+ and [Pillow](https://python-pillow.org/). No other Python packages are needed.
+
+- **Posters / covers** from GameTDB: whole case wraps (`covers/full/`) and flat fronts (`covers/`).
+- **Icons / tiles** in `cache/<title id>.jpg`, square 256×256 as nx2-flow requires. Uses a game folder's own icon or a NUP's embedded icon first; otherwise a SteamGridDB square/icon, or a clean square crop of the cover.
+- **Backgrounds** from SteamGridDB (optional, needs a free API key): `backgrounds/<title id>/sgdb-<id>.jpg`, resized for the menu.
+- **Metadata** from GameTDB: titles, publisher, developer, release date, genres, players, ratings, descriptions and localized titles stored as JSON in `metadata/`; plus `cache/<id>.nspfacts` so nx2-flow shows clean title/publisher for NSP files without console keys, and optional `info.txt` filling for unpacked game folders.
+- **Offline name index** `covers/gametdb-names.txt` in the menu's own format.
+- **View folder pictures** for folders defined in `views.txt` (`folders/<folder name>.png`).
+- Optional `--offline-menu-cfg` to switch `menu.cfg` to offline-only cover behaviour.
+
+> **Not affiliated with Nintendo, Olmectron, GameTDB or SteamGridDB.** This tool downloads no games, keys or console files. Artwork and metadata belong to their respective owners; use it only with games and artwork you are entitled to use.
+
+## What nx2-flow reads
+
+From nx2-flow's `menu/source/covers.h`, `covers.cpp`, `style.cpp`, `library.cpp` and `library.h`:
+
+| File on the SD card | What it is |
+|---|---|
+| `/nx2-flow/covers/full/<ID>.jpg` (or `.png`/`.jpeg`) | Whole case wrap: back, spine and front. Preferred by case-turning views. |
+| `/nx2-flow/covers/<ID>.jpg` (or `.png`/`.jpeg`) | Front cover only. Used for flat covers and as fallback. |
+| `/nx2-flow/covers/ids.txt` | Lines `<title id>=<GameTDB code>`. Ties a 16-hex title ID to the code GameTDB files its art under. |
+| `/nx2-flow/covers/gametdb-names.txt` | GameTDB names index (`<code>\t<namekey>`), the menu's fallback when a game has no code. |
+| `/nx2-flow/cache/<title id>.jpg` | Square game icon/tile (the menu only accepts square JPEGs). |
+| `/nx2-flow/cache/<title id>.nspfacts` | Lines `key=value`: `size`, `title`, `publisher`, `version`, etc. If `size` matches the NSP, the menu reads these without needing console keys. |
+| `/nx2-flow/backgrounds/<title id>/<picture>` | A game's own background pictures for a style's `selected` layer. The menu picks one at random; keep them reasonably small. |
+| `/nx2-flow/folders/<folder name>.png` (or `.jpg`) | Square picture for a folder in `views.txt` (`/ \ : * ? " < > |` in the folder name become `_`). |
+| `/nx2-flow/<title id>/info.txt` (in a game folder) | `title_id`, `title`, `publisher`, `version`, etc. for unpacked game folders. |
+
+`<ID>` may be the 16-hex title ID or the GameTDB code. This tool files art under the **title ID** (or under a safe title for games with no title ID), and writes the code mapping to `ids.txt`; the menu finds it either way.
+
+Extended metadata from GameTDB (synopsis, genres, ratings, …) is not shown by nx2-flow's own views. It is written to `metadata/` for companion tools, cataloguing or future use. The metadata that nx2-flow *does* display (title and publisher in the shelf) is supplied through `cache/<id>.nspfacts` and, optionally, folder `info.txt`.
+
+## Installation
+
+### Windows
+
+1. Install [Python 3.10 or newer](https://www.python.org/downloads/windows/) (tick **Add python.exe to PATH**).
+2. Open PowerShell or Command Prompt in this folder and run:
+
+   ```powershell
+   py -3 -m pip install -r requirements.txt
+   ```
+
+   (or install the tool itself with `py -3 -m pip install .`, which adds the `nx2flow-posters` command).
+
+3. Run it with the included launcher (no installation step needed):
+
+   ```bat
+   nx2posters.cmd "E:\nx2-flow\games"
+   ```
+
+   or `py -3 nx2posters.py "E:\nx2-flow\games"`, or `nx2flow-posters ...` if you installed the package.
+
+### Linux / macOS
+
+```bash
+python3 -m pip install -r requirements.txt      # Pillow only
+./nx2posters /media/SD/nx2-flow/games
+```
+
+If your system Python is "externally managed" (common on recent Debian/Ubuntu/Fedora), either install Pillow through your package manager (for example `sudo apt install python3-pil`) or use a virtual environment:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+./nx2posters /media/SD/nx2-flow/games
+```
+
+To install the command system-wide for your user:
+
+```bash
+python3 -m pip install --user .
+nx2flow-posters /media/SD/nx2-flow/games
+```
+
+## Quick start
+
+Point the tool at any of these:
+
+- the **SD card root** that contains `nx2-flow/` (`E:\` or `/media/SD`);
+- the **nx2-flow data folder** itself (`E:\nx2-flow`);
+- the **games folder** (`E:\nx2-flow\games`, or any other folder);
+- or use explicit `--card`, `--out` and `--games` options.
+
+```bash
+# A card's games folder (most common)
+./nx2posters /media/SD/nx2-flow/games
+
+# The whole SD card root
+./nx2posters /media/SD
+./nx2posters --card E:\
+
+# A plain folder of games staged into <folder>/nx2-flow, or written elsewhere
+./nx2posters ~/roms
+./nx2posters ~/roms --out /media/SD/nx2-flow
+
+# Get backgrounds too (free API key from steamgriddb.com > Preferences > API)
+export STEAMGRIDDB_API_KEY="your-key"      # PowerShell: $env:STEAMGRIDDB_API_KEY="your-key"
+./nx2posters /media/SD/nx2-flow/games --backgrounds 2
+
+# Later, with no network at all: refresh metadata/ids from the cached GameTDB list
+./nx2posters /media/SD/nx2-flow/games --offline
+
+# Make the card itself stop attempting online cover lookups
+./nx2posters /media/SD/nx2-flow/games --offline-menu-cfg
+```
+
+The tool prints progress per game and a summary at the end. Unmatched games are listed with a hint; the rest of the library is still processed.
+
+## What it scans
+
+The scanner follows nx2-flow's own discovery rules (`menu/source/library.cpp`, `nup.cpp`):
+
+- **NUP** containers, whole or split into parts: `.nup.001`, `.nup.part1`, `.nup.aa`, `.nu0`, `Game.001.nup`, `Game.part1.nup`, or a folder of bare `00`, `01`, … files. It reads the NUP superblock, table of contents and package fact blocks (title, publisher, version, icon, NACP/NPDM) without reading the game's data.
+- **NSP** files, whole or split (`.nsp.001`, `.nsp.part1`). The title ID comes from the ticket name in the PFS0 header, or from `[0100…]` in the filename.
+- **Game card dumps (`.xci`)**, whole or split. A title ID is read from `[0100…]` in the filename or from the menu's cached `cache/<hash>.xcigames` file. Multi-game dumps cached by the menu are split into their games.
+- **Unpacked game folders** (`exefs/main` or `exefs.nsp` plus `romfs.bin`, `romfs/`, `rom32.map` or `romfs.map`). Metadata is read from `info.txt`, `direct.txt`, `exefs/main.npdm` and `control.nacp` / `control/control.nacp` (including Horizon OS 21+ compressed NACP). Folder icons (`icon.jpg`, `icon.png`, `icon_*.dat`) are picked up.
+- Nested folders up to three levels below the games folder (as nx2-flow does). Hidden folders and asset folders (`covers`, `cache`, `styles`, `backgrounds`, `folders`, `metadata`, …) are skipped.
+- NSP updates (ID ending `800`) and DLC that belong to a base game in the same folder are folded into it so they don't produce stray entries.
+
+Homebrew `.nro` programs and plugin-provided emulator games (3DS, Wii, GameCube via `/nx2-flow/plugins/*.ini`) are not scanned. Only Switch / Switch 2 games in the forms above are handled.
+
+## GameTDB matching and metadata
+
+GameTDB's public Switch list (`switchtdb.zip`) needs **no key**. It is downloaded once, cached in a per-user cache folder (`~/.cache/nx2flow-posters` on Linux, `~/Library/Caches/nx2flow-posters` on macOS, `%LOCALAPPDATA%\nx2flow-posters\cache` on Windows) and refreshed automatically after 7 days, or with `--refresh-gametdb`.
+
+Each game title is matched against every GameTDB name (all locale titles and the database name), using a normalized key that ignores case, punctuation, accents and trademarks (`™`, `®`), treats `&` and `and` alike, and supports non-Latin titles such as Japanese. When several GameTDB codes share a name, region-free/US entries are preferred.
+
+If a title doesn't match:
+
+```bash
+# Assign by game title or directly by 16-hex title ID (repeatable)
+./nx2posters /media/SD/nx2-flow/games --assign "My Game=ABCDE"
+./nx2posters /media/SD/nx2-flow/games --assign "0100123456780000=ABCDE"
+
+# Or edit covers/ids.txt on the card; existing mappings are always respected
+echo "0100123456780000=ABCDE" >> /media/SD/nx2-flow/covers/ids.txt
+```
+
+Existing lines in `covers/ids.txt` are never overwritten unless you pass `--rematch-ids` (fresh exact name matches then replace stale mappings; `--assign` still wins). A wrong region or edition can be corrected the same way.
+
+Metadata written from GameTDB includes: code, title, GameTDB name, type, region, languages, publisher, developer, release date (plus regional dates where present), genres, input/Wi-Fi player counts, play modes, age ratings and descriptors, synopsis, and every localized title/synopsis that has content.
+
+## Output layout
+
+Inside the resolved `nx2-flow` data folder:
+
+```text
+covers/
+  full/<title id>.jpg             whole case wraps (1294×1000, as made by the companion)
+  <title id>.jpg                  flat fronts (615×1000)
+  ids.txt                         <title id>=<GameTDB code> (existing lines kept)
+  gametdb-names.txt               GameTDB name index in the menu's format
+cache/
+  <title id>.jpg                  256×256 square icons
+  <title id>.nspfacts             size/title/publisher facts the menu reads for NSPs
+backgrounds/
+  <title id>/sgdb-<id>.jpg        SteamGridDB backgrounds, at most 1920 px wide
+folders/
+  <view folder name>.png          256×256 pictures for views.txt folders
+metadata/
+  index.json                      summary of every scanned title
+  <title id>.json                 full record per game (local facts + GameTDB metadata + art status)
+menu.cfg                          only edited with --offline-menu-cfg
+```
+
+Image shapes follow nx2-flow's companion app: wraps are 1294×1000 (front 615 + spine 64 + back 615), fronts 615×1000, icons 256×256 square JPEG, backgrounds at most 1920 px wide, folder pictures 256×256 PNG.
+
+### `metadata/index.json` (schema 1)
+
+```json
+{
+  "schema": 1,
+  "generated_by": "nx2flow-posters 1.0.0",
+  "generated_at": "2026-12-28T20:00:00Z",
+  "gametdb_version": "20261228224314",
+  "game_count": 2,
+  "games": [
+    {
+      "key": "01007ef00011e000",
+      "title_id": "01007ef00011e000",
+      "title": "The Legend of Zelda: Breath of the Wild",
+      "publisher": "Nintendo",
+      "developer": "Nintendo",
+      "release_date": "2017-03-03",
+      "genres": ["action", "adventure", "role-playing"],
+      "gametdb_code": "AAAAA",
+      "gametdb_match": "gametdb-name",
+      "art": {"wrap": true, "front": true, "icon": true, "backgrounds": 1},
+      "file": "metadata/01007ef00011e000.json"
+    }
+  ]
+}
+```
+
+Each per-game file contains the local scan facts (`sources`, `local_title`, `version`, `publisher`), the full `gametdb` object (including `synopsis` and `locales`), per-art status (`downloaded` / `existing` / `missing` / `failed` / `skipped` with relative file paths) and any errors for that game. Records are written even for unmatched games, with `gametdb: null`.
+
+## How existing files are treated
+
+- By default the tool **only fills gaps**: an existing wrap, front cover, icon or background folder is kept and reported as `(kept)`. Existing `covers/ids.txt` mappings and existing `cache/<id>.nspfacts` from the console are preserved; only missing fields are filled in.
+- `--force` downloads and overwrites artwork, cleans up stale `sgdb-*` backgrounds and alternate-extension covers for the same game (so the menu doesn't keep showing an old file filed under the GameTDB code), and rewrites the metadata records. Console-extracted `nspfacts`/`xcigames` data is still preserved when its `size` matches.
+- Writes are atomic (temporary `.part` file, then replace), so an interrupted run doesn't leave half-written images.
+- `--skip wrap,front,icon,background,metadata,folder-pictures` disables individual kinds (aliases: `covers`, `cover`, `wraps`, `backgrounds`).
+- `--backgrounds N` (default 1) sets how many SteamGridDB heroes to save per game; `--no-backgrounds` disables that entirely.
+- `--quality high|medium|low` chooses which GameTDB picture sizes are tried first (`coverfullHQ` → `coverfullM` → `coverfull`; `coverHQ` → `coverM` → `cover`). High is the default and matches nx2-flow's Switch 2 default.
+- `--region auto|US|EN|JA|KO|FR|DE|ES|IT|NL|PT|RU|AU|ZH` tries a GameTDB region first. `auto` follows the code, as the menu does.
+- `--jobs N` processes N games in parallel (default 4).
+
+## SteamGridDB (optional)
+
+SteamGridDB supplies the backgrounds that nx2-flow's styles show behind the selected game, and also serves as a fallback for wraps, fronts and icons when GameTDB has nothing suitable.
+
+1. Create a free account at [steamgriddb.com](https://www.steamgriddb.com/), then go to **Preferences → API** and copy your key.
+2. Provide it in one of these ways (first match wins):
+   - `--sgdb-key KEY` on the command line (use `--sgdb-key ""` to ignore a key stored on the card);
+   - the `STEAMGRIDDB_API_KEY` or `SGDB_KEY` environment variable;
+   - an existing `sgdb_key=` line in the card's `menu.cfg`.
+3. The key is only sent as an `Authorization: Bearer …` header to `www.steamgriddb.com`; it is never written to the card by this tool and never sent to image CDNs.
+
+Without a key, everything else still works: GameTDB covers, wraps and metadata, local-NUP/folder icons, and icons cropped from the front cover. Backgrounds are skipped, and the summary/`index` show that no SteamGridDB key was given.
+
+If SteamGridDB refuses the key, the tool warns once and continues with GameTDB-only artwork.
+
+## Keeping the console offline
+
+nx2-flow does **not** contact the internet on its own during normal use; it only downloads when asked in **Settings → Covers** (and only when a game lacks art). With all artwork already in place, the console needs no internet access.
+
+For extra assurance, `--offline-menu-cfg` edits `menu.cfg` (keeping comments, order and unknown keys) to set:
+
+```ini
+cover_match=off
+backgrounds=off
+```
+
+and removes `sgdb_key`. This does not hide any graphics; it only disables the menu's online lookups/downloads. If you later want to download from the console again, change those values back in Settings or in `menu.cfg`.
+
+Use `--offline` on the PC afterwards to run with no network requests at all, relying on the cached GameTDB list.
+
+### `--update-info-txt` (optional)
+
+For unpacked game folders only, this fills missing `title` and `publisher` (and `title_id` if absent) in the folder's `info.txt` from GameTDB. Existing non-empty values, comments and unknown keys are kept. This changes files inside your game folders, so it is off by default. For NSP files, `cache/<id>.nspfacts` is written automatically unless you pass `--no-nsp-facts`.
+
+## Windows notes
+
+- Use quotes around paths with spaces: `nx2posters.cmd "D:\Games\My Switch Games"`.
+- `nx2posters.cmd` uses `py -3` when available and falls back to `python`.
+- ANSI colour is not required; output is plain text, and stdout/stderr are switched to UTF-8 where supported.
+- The SD card can be exFAT or FAT32; files written are small (wraps are typically 1–3 MB).
+- Long folder and file names are handled through `pathlib`; no platform-specific commands are called by the tool.
+
+## Limitations
+
+- Only the **Switch** GameTDB list (`switchtdb.zip`) is used. 3DS, Wii, GameCube, DS and other plugin sites are not downloaded.
+- XCI files contain no plaintext title ID; provide `[0100…]` in the filename or let nx2-flow's `cache/<hash>.xcigames` cache identify them. Without either, only a name-based SteamGridDB background could be filed (under the file's name).
+- Name matching is exact after normalization. Scene release tags or heavily edited titles may not match; use `--assign` or `ids.txt`.
+- A generic square crop of the front cover is used as an icon only when no real icon is available (no folder/NUP icon, no SteamGridDB square/icon). It is valid for the menu, not always as pretty as the real icon.
+- `--update-info-txt` and the metadata JSON do not make nx2-flow display synopses/genres: those are stored for other tools; nx2-flow's own views show title, publisher, version, art and backgrounds.
+- Homebrew and plugin games are out of scope.
+
+## Development and tests
+
+The test suite uses synthetic NUP/NSP/XCI/folder fixtures and mocked HTTP responses; it never downloads real artwork.
+
+```bash
+python3 -m pip install -e . pytest
+pytest
+```
+
+or, without installing:
+
+```bash
+PYTHONPATH=src python3 -m pytest
+```
+
+(plus Pillow and pytest available on `PYTHONPATH`).
+
+Source layout:
+
+```text
+src/nx2flow_posters/
+  cli.py        argument parsing and summary
+  nx2flow.py    card layout detection, key=value settings, safe names, atomic writes
+  scanner.py    NUP/NSP/XCI/folder scanning and header/NACP/NPDM parsing
+  gametdb.py    GameTDB download/cache, XML parsing, matching, names file, regions
+  sgdb.py       SteamGridDB client
+  images.py     Pillow conversions (wrap composition, icons, fronts, backgrounds, folder PNGs)
+  pipeline.py   orchestration: matching, downloads, ids.txt, nspfacts, metadata, folder pictures
+  http.py       urllib-based GET client with retries and size limits
+```
+
+## License
+
+MIT (see `LICENSE`). This project is an independent helper and is not affiliated with or endorsed by Nintendo, Olmectron, GameTDB or SteamGridDB.

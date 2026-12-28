@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run nx2flow-posters from this folder on Linux/macOS.
+# Usage: ./nx2posters /media/SD/nx2-flow/games
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec python3 "$DIR/nx2posters.py" "$@"

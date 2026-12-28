@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nx2flow-posters"
+version = "1.0.0"
+description = "Offline posters, images and metadata for nx2-flow game libraries"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["Pillow>=10.0"]
+license = { text = "MIT" }
+
+[project.scripts]
+nx2flow-posters = "nx2flow_posters.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"
