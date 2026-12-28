@@ -44,7 +44,7 @@ from .nx2flow import (
     update_cfg_lines,
     window_safe_filename,
 )
-from .scanner import Game, scan_games
+from .scanner import Game, scan_games, title_is_placeholder
 from .sgdb import SgdbError, SgdbImage, SteamGridDB
 
 ART_KINDS = ("wrap", "front", "icon", "background")
@@ -134,10 +134,27 @@ class Target:
     match_method: str = ""  # assigned, ids.txt, gametdb-name, manual-search, manual, sgdb-search, ""
     persist_code: bool = False
     sgdb_game_id: int | None = None
+    display_title: str = ""  # Title chosen in search / saved from SteamGridDB
 
     @property
     def has_id(self) -> bool:
         return bool(_ID_RE.match(self.title_id))
+
+
+def _display_title(target: Target) -> str:
+    return target.display_title or target.title
+
+
+def _source_lines(target: Target, *, full_path: bool = False) -> list[str]:
+    """Where a game lives on this computer, for prompts and verbose logs."""
+    lines: list[str] = []
+    for game in target.games:
+        label = "Folder" if game.form == "folder" else "File"
+        shown = game.host_path if full_path else game.host_path.name
+        line = f"{label}: {shown}"
+        if line not in lines:
+            lines.append(line)
+    return lines
 
 
 @dataclass
@@ -259,6 +276,7 @@ def _build_targets(
     options: Options,
     db: GameTDB,
     sgdb_matches: dict[str, int] | None = None,
+    sgdb_names: dict[str, str] | None = None,
 ) -> tuple[list[Target], dict[str, str], dict[str, str]]:
     """Group games by title id, assign GameTDB codes. Returns targets and id-map updates."""
     id_assign: dict[str, str] = {}
@@ -341,6 +359,11 @@ def _build_targets(
         known_sgdb = None
         if sgdb_matches:
             known_sgdb = sgdb_matches.get(art_id) or sgdb_matches.get(art_id.lower())
+        known_sgdb_name = ""
+        if known_sgdb and sgdb_names:
+            known_sgdb_name = (sgdb_names.get(art_id) or sgdb_names.get(art_id.lower()) or "").strip()
+            if known_sgdb_name and known_sgdb_name not in titles:
+                titles.append(known_sgdb_name)
         targets.append(Target(
             index=order,
             key=key,
@@ -354,6 +377,7 @@ def _build_targets(
             match_method=method,
             persist_code=persist,
             sgdb_game_id=known_sgdb,
+            display_title=known_sgdb_name if known_sgdb else "",
         ))
 
     # Existing id lines as given (so working files with uppercase keys stay).
@@ -855,7 +879,7 @@ def _full_record(result: TargetResult, generated_at: str) -> dict[str, Any]:
         "generated_at": generated_at,
         "key": target.art_id,
         "title_id": target.title_id or None,
-        "title": tdb.title if tdb is not None else local["title"],
+        "title": tdb.title if tdb is not None else (target.display_title or local["title"]),
         "local_title": local["title"],
         "publisher": local["publisher"] or (tdb.publisher if tdb else ""),
         "developer": tdb.developer if tdb else "",
@@ -881,7 +905,7 @@ def _write_metadata(ctx: _Context, results: list[TargetResult]) -> int:
     used_files: set[str] = set()
     summaries: list[dict[str, Any]] = []
 
-    for result in sorted(results, key=lambda r: (r.target.title.lower(), r.target.art_id)):
+    for result in sorted(results, key=lambda r: (_display_title(r.target).lower(), r.target.art_id)):
         target = result.target
         stem = window_safe_filename(target.art_id)
         filename = f"{stem}.json"
@@ -940,12 +964,23 @@ def _json_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
 
 
-def _update_info_txt(game: Game, title_id: str, code: str, db: GameTDB) -> bool:
+def _update_info_txt(
+    game: Game,
+    title_id: str,
+    code: str,
+    db: GameTDB,
+    *,
+    fallback_title: str = "",
+    fallback_publisher: str = "",
+    overwrite_unhelpful: bool = False,
+) -> bool:
     """Fill missing title/publisher (and title_id) in a game folder's info.txt."""
     if game.form != "folder":
         return False
-    tdb = db.get(code)
-    if tdb is None:
+    tdb = db.get(code) if code else None
+    title = (tdb.title if tdb is not None else "") or fallback_title
+    publisher = (tdb.publisher if tdb is not None else "") or fallback_publisher
+    if tdb is None and not title and not publisher:
         return False
     info_path = game.host_path / "info.txt"
     try:
@@ -956,10 +991,14 @@ def _update_info_txt(game: Game, title_id: str, code: str, db: GameTDB) -> bool:
     wanted: dict[str, str] = {}
     if title_id and not values.get("title_id"):
         wanted["title_id"] = title_id
-    if tdb.title and not values.get("title"):
-        wanted["title"] = tdb.title
-    if tdb.publisher and not values.get("publisher"):
-        wanted["publisher"] = tdb.publisher
+    current_title = values.get("title", "")
+    if title and (
+        not current_title
+        or (overwrite_unhelpful and title_is_placeholder(current_title, title_id))
+    ):
+        wanted["title"] = title
+    if publisher and not values.get("publisher"):
+        wanted["publisher"] = publisher
     if not wanted:
         return False
     try:
@@ -1180,10 +1219,30 @@ def _load_sgdb_matches(data_dir: Path) -> dict[str, int]:
     return out
 
 
-def _save_sgdb_match(data_dir: Path, key: str, game_id: int) -> None:
-    matches = _load_sgdb_matches(data_dir)
-    matches[str(key)] = int(game_id)
-    atomic_write_text(_sgdb_matches_path(data_dir), _json_text(matches))
+def _load_sgdb_names(data_dir: Path) -> dict[str, str]:
+    """Saved SteamGridDB game names: ``{art key: game name}``."""
+    try:
+        raw = json.loads(_sgdb_matches_path(data_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in raw.items():
+        if isinstance(value, dict) and isinstance(value.get("name"), str) and value["name"].strip():
+            out[str(key)] = value["name"].strip()
+    return out
+
+
+def _save_sgdb_match(data_dir: Path, key: str, game_id: int, name: str = "") -> None:
+    try:
+        raw = json.loads(_sgdb_matches_path(data_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    raw[str(key)] = {"id": int(game_id), "name": name.strip()} if name.strip() else {"id": int(game_id)}
+    atomic_write_text(_sgdb_matches_path(data_dir), _json_text(raw))
 
 
 def _sgdb_unavailable_reason(ctx: _Context) -> str:
@@ -1240,9 +1299,12 @@ def _interactive_sgdb(ctx: _Context, target: Target, ask: Any, say: Any, *, defa
             if 1 <= number <= len(results):
                 picked = results[number - 1]
                 target.sgdb_game_id = picked.id
+                target.display_title = picked.name
+                if picked.name and picked.name not in target.titles:
+                    target.titles.append(picked.name)
                 ctx.sgdb_matches[target.art_id] = picked.id
                 try:
-                    _save_sgdb_match(ctx.data_dir, target.art_id, picked.id)
+                    _save_sgdb_match(ctx.data_dir, target.art_id, picked.id, picked.name)
                     say(f"  Using SteamGridDB: {picked.name} (id {picked.id}). Saved for this game.")
                 except OSError as exc:
                     say(f"  Using SteamGridDB: {picked.name} (id {picked.id}). (Could not save the choice: {exc})")
@@ -1265,8 +1327,16 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
             return None
 
     title_id = f" ({target.title_id})" if target.title_id else ""
+    shown = _display_title(target)
     say("")
-    say(f'No GameTDB match for "{target.title}"{title_id}.')
+    if title_is_placeholder(shown, target.title_id):
+        suffix = "" if shown.lower() == target.title_id.lower() else title_id
+        say(f'No usable game title was found for "{shown}"{suffix}.')
+        say("  Enter the game's name so it can be worked out which game it is.")
+    else:
+        say(f'No GameTDB match for "{shown}"{title_id}.')
+    for line in _source_lines(target):
+        say(f"  {line}")
     pending: str | None = None
     while True:
         if pending is not None:
@@ -1295,6 +1365,9 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
             target.persist_code = target.has_id
             found = ctx.db.get(code)
             if found is not None:
+                target.display_title = found.title
+                if found.title and found.title not in target.titles:
+                    target.titles.append(found.title)
                 say(f"  Using [{found.code}] {found.title}.")
             else:
                 say(f"  Note: [{code}] is not in the cached GameTDB list; artwork will still be requested under that code.")
@@ -1340,6 +1413,9 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
                 target.code = picked.code
                 target.match_method = "manual-search"
                 target.persist_code = target.has_id
+                target.display_title = picked.title
+                if picked.title and picked.title not in target.titles:
+                    target.titles.append(picked.title)
                 say(f"  Using [{picked.code}] {picked.title}.")
                 return
             say(f"  Choose a number from 1 to {len(results)}.")
@@ -1418,7 +1494,8 @@ def run(
         return report
 
     sgdb_matches = _load_sgdb_matches(data_dir)
-    targets, id_updates, _ = _build_targets(games, existing_ids, options, db, sgdb_matches)
+    sgdb_names = _load_sgdb_names(data_dir)
+    targets, id_updates, _ = _build_targets(games, existing_ids, options, db, sgdb_matches, sgdb_names)
     report.targets = len(targets)
     matched = sum(1 for t in targets if t.code)
     report.matched = matched
@@ -1446,11 +1523,11 @@ def run(
             if target.code and target.has_id:
                 id_updates[target.title_id.lower()] = target.code
             if target.code:
-                reporter.info(f"  {target.title}: matched GameTDB [{target.code}]")
+                reporter.info(f"  {_display_title(target)}: matched GameTDB [{target.code}]")
             elif target.sgdb_game_id:
-                reporter.info(f"  {target.title}: matched SteamGridDB id {target.sgdb_game_id}")
+                reporter.info(f"  {_display_title(target)}: matched SteamGridDB id {target.sgdb_game_id}")
             else:
-                reporter.info(f"  {target.title}: left unmatched")
+                reporter.info(f"  {_display_title(target)}: left unmatched")
     elif pending_search and not options.interactive:
         reporter.detail("No interactive search for unmatched games (run in a terminal or pass --interactive).")
     report.matched = sum(1 for t in targets if t.code)
@@ -1463,11 +1540,15 @@ def run(
         nonlocal done
         done += 1
         summary = _status_summary(result)
-        reporter.info(f"[{done}/{total}] {result.target.title}: {summary}")
+        shown_title = _display_title(result.target)
+        reporter.info(f"[{done}/{total}] {shown_title}: {summary}")
         for error in result.errors:
-            reporter.warn(f"{result.target.title}: {error}")
-        if options.verbose and result.target.code:
-            reporter.detail(f"    id={result.target.title_id or '-'} code={result.target.code} ({result.target.match_method})")
+            reporter.warn(f"{shown_title}: {error}")
+        if options.verbose:
+            for line in _source_lines(result.target, full_path=True):
+                reporter.detail(f"    {line}")
+            if result.target.code:
+                reporter.detail(f"    id={result.target.title_id or '-'} code={result.target.code} ({result.target.match_method})")
 
     if options.jobs <= 1 or total <= 1:
         for target in targets:
@@ -1492,7 +1573,7 @@ def run(
     results.sort(key=lambda r: r.target.index)
     report.results = results
     for result in results:
-        report.errors.extend(f"{result.target.title}: {e}" for e in result.errors)
+        report.errors.extend(f"{_display_title(result.target)}: {e}" for e in result.errors)
         for kind in ("wrap", "front", "icon"):
             status = (result.art.get(kind) or {}).get("status")
             if status == "downloaded":
@@ -1511,7 +1592,7 @@ def run(
 
     report.matched = sum(1 for r in results if r.target.code)
     report.sgdb_matched = sum(1 for r in results if not r.target.code and r.sgdb_game_id)
-    report.unmatched = [r.target.title for r in results if not r.target.code and not r.sgdb_game_id]
+    report.unmatched = [_display_title(r.target) for r in results if not r.target.code and not r.sgdb_game_id]
 
     # ---- Write covers/ids.txt (manual keys preserved; new matches added). ----
     if id_updates:
@@ -1531,17 +1612,39 @@ def run(
             atomic_write_text(ids_path, new_text)
             reporter.detail(f"wrote {ids_path}")
 
-    # ---- Optional: fill missing folder metadata in info.txt. ----
-    if options.update_info_txt:
-        updated = 0
-        for result in results:
-            if not result.target.code:
+    # ---- Folder metadata in info.txt: --update-info-txt, plus automatic
+    # repair for unnamed folders whose title was only a number/id. ----
+    updated = 0
+    for result in results:
+        target = result.target
+        tdb = result.gametdb
+        fallback_title = (tdb.title if tdb is not None else "") or target.display_title
+        fallback_publisher = tdb.publisher if tdb is not None else ""
+        for game in target.games:
+            if game.form != "folder":
                 continue
-            for game in result.target.games:
-                if game.form == "folder" and _update_info_txt(game, result.target.title_id, result.target.code, db):
-                    updated += 1
-                    reporter.detail(f"updated info.txt: {game.host_path}")
-        report.info_updated = updated
+            auto_fix = (
+                game.title_unknown
+                and bool(fallback_title)
+                and "metadata" not in options.skip
+            )
+            if not (options.update_info_txt or auto_fix):
+                continue
+            if not target.code and not fallback_title:
+                continue
+            code = target.code if tdb is not None else ""
+            if _update_info_txt(
+                game,
+                target.title_id,
+                code,
+                db,
+                fallback_title=fallback_title,
+                fallback_publisher=fallback_publisher,
+                overwrite_unhelpful=True,
+            ):
+                updated += 1
+                reporter.detail(f"updated info.txt: {game.host_path}")
+    report.info_updated = updated
 
     # ---- Metadata JSON. ----
     report.metadata_written = _write_metadata(ctx, results)

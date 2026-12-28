@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .nx2flow import Layout, parse_settings, to_card_path
+from .nx2flow import Layout, parse_settings, read_settings, to_card_path
 
 MAX_PARTS = 64
 PART_INDEX_LIMIT = 1024
@@ -66,6 +66,7 @@ class Game:
     note: str = ""
     own_title: str = ""  # Title read from the game itself (not the file name)
     file_title: str = ""  # Title derived from the file/folder name
+    title_unknown: bool = False  # No real title found; title is a placeholder folder/id
 
     @property
     def has_id(self) -> bool:
@@ -508,6 +509,58 @@ class _Container:
     nameless: bool = False
 
 
+_HEX_ID_TITLE_RE = re.compile(r"^\[?[0-9a-fA-F]{16}\]?$")
+
+
+def title_is_placeholder(title: str, title_id: str = "") -> bool:
+    """True for empty titles, bare numbers, or a raw title id used as a name."""
+    text = (title or "").strip()
+    if not text:
+        return True
+    if title_id and text.lower() == title_id.lower():
+        return True
+    if text.isdigit():
+        return True
+    return bool(_HEX_ID_TITLE_RE.match(text))
+
+
+def _cached_game_metadata(layout: Layout, title_id: str) -> tuple[str, str, str]:
+    """Title/publisher/version nx2-flow (or an earlier run) cached for a title id.
+
+    Checks ``cache/<id>.nspfacts`` and ``cache/library.txt``. Used for unnamed
+    game folders whose own files do not carry a title.
+    """
+    if not title_id:
+        return "", "", ""
+    cache_dir = layout.data_dir / "cache"
+    title = publisher = version = ""
+    facts_path = cache_dir / f"{title_id}.nspfacts"
+    if facts_path.is_file():
+        facts = read_settings(facts_path)
+        title = facts.get("title", "").strip()
+        publisher = facts.get("publisher", "").strip()
+        version = facts.get("version", "").strip()
+    library = cache_dir / "library.txt"
+    if (not title or not publisher or not version) and library.is_file():
+        try:
+            lines = library.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            fields = line.split("\t")
+            if len(fields) < 9 or fields[3].strip().lower() != title_id.lower():
+                continue
+            if not title and fields[4].strip():
+                title = fields[4].strip()
+            if not publisher and fields[5].strip():
+                publisher = fields[5].strip()
+            if not version and fields[6].strip():
+                version = fields[6].strip()
+            if title and publisher and version:
+                break
+    return title, publisher, version
+
+
 def is_game_folder(path: Path) -> bool:
     try:
         names = {entry.name for entry in path.iterdir()}
@@ -530,6 +583,7 @@ def _read_folder_game(path: Path, layout: Layout, card_path: str) -> Game:
     title = ""
     publisher = ""
     version = ""
+    info_title_placeholder = False
     info_path = path / "info.txt"
     if info_path.is_file():
         info = parse_settings(info_path.read_text(encoding="utf-8", errors="replace"))
@@ -539,6 +593,10 @@ def _read_folder_game(path: Path, layout: Layout, card_path: str) -> Game:
             if value:
                 title_id = _hex16(value)
         title = info.get("title", "").strip()
+        if title_is_placeholder(title, title_id):
+            if title:
+                info_title_placeholder = True
+            title = ""
         publisher = info.get("publisher", "").strip()
         version = info.get("version", "").strip()
     if not title_id:
@@ -551,8 +609,9 @@ def _read_folder_game(path: Path, layout: Layout, card_path: str) -> Game:
                     value = int(match.group(1), 16)
                     if value:
                         title_id = _hex16(value)
-                    if not title and match.group(3).strip():
-                        title = match.group(3).strip()
+                    candidate_title = match.group(3).strip()
+                    if not title and candidate_title and not title_is_placeholder(candidate_title, title_id):
+                        title = candidate_title
     npdm = _read_at(path / "exefs" / "main.npdm", 0, 1 << 16)
     if not title_id and npdm:
         value = npdm_program_id(npdm)
@@ -563,19 +622,31 @@ def _read_folder_game(path: Path, layout: Layout, card_path: str) -> Game:
             if nacp_at.is_file():
                 nacp = _read_at(nacp_at, 0, 1 << 20)
                 t, p, v = nacp_info(nacp)
-                if not title and t:
+                if not title and t and not title_is_placeholder(t, title_id):
                     title = t
                 if not publisher and p:
                     publisher = p
                 if not version and v:
                     version = v
                 break
+    # Console/earlier-run caches can name a folder whose own files cannot.
+    if title_id and (not title or not publisher or not version):
+        cached_title, cached_publisher, cached_version = _cached_game_metadata(layout, title_id)
+        if not title and cached_title and not title_is_placeholder(cached_title, title_id):
+            title = cached_title
+        if not publisher:
+            publisher = cached_publisher
+        if not version:
+            version = cached_version
     file_title = plain_name(path.name + ".x")
-    own_title = title
-    if not title:
-        title = file_title
+    if title_is_placeholder(file_title, title_id):
+        file_title = path.name
     if not title_id:
         title_id = id_in_name(path.name)
+    own_title = title
+    title_unknown = (not title) and (info_title_placeholder or title_is_placeholder(file_title, title_id))
+    if not title:
+        title = file_title
 
     icon_path: Path | None = None
     for folder in (path, path / "control"):
@@ -606,6 +677,7 @@ def _read_folder_game(path: Path, layout: Layout, card_path: str) -> Game:
         icon_path=icon_path,
         own_title=own_title,
         file_title=file_title,
+        title_unknown=title_unknown,
         note="Unpacked",
     )
 

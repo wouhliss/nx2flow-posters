@@ -7,7 +7,7 @@ It runs on **Windows, Linux and macOS** with Python 3.10+ and [Pillow](https://p
 - **Posters / covers** from GameTDB: whole case wraps (`covers/full/`) and flat fronts (`covers/`).
 - **Icons / tiles** in `cache/<title id>.jpg`, square 256×256 as nx2-flow requires. Uses a game folder's own icon or a NUP's embedded icon first; otherwise a SteamGridDB square/icon, or a clean square crop of the cover.
 - **Backgrounds** from SteamGridDB (optional, needs a free API key): `backgrounds/<title id>/sgdb-<id>.jpg`, resized for the menu.
-- **Metadata** from GameTDB: titles, publisher, developer, release date, genres, players, ratings, descriptions and localized titles stored as JSON in `metadata/`; plus `cache/<id>.nspfacts` so nx2-flow shows clean title/publisher for NSP files without console keys, and optional `info.txt` filling for unpacked game folders.
+- **Metadata** from GameTDB: titles, publisher, developer, release date, genres, players, ratings, descriptions and localized titles stored as JSON in `metadata/`; plus `cache/<id>.nspfacts` so nx2-flow shows clean title/publisher for NSP files without console keys, and `info.txt` title repair for unpacked game folders that have no usable title (optional full metadata fill with `--update-info-txt`).
 - **Offline name index** `covers/gametdb-names.txt` in the menu's own format.
 - **Interactive search for unmatched games**: when no GameTDB entry is found automatically, the tool asks you for a game name, lists matching GameTDB entries to choose from, and offers a SteamGridDB search when GameTDB has no entry at all. Your picks are saved so you are not asked again.
 - **View folder pictures** for folders defined in `views.txt` (`folders/<folder name>.png`).
@@ -120,7 +120,7 @@ The scanner follows nx2-flow's own discovery rules (`menu/source/library.cpp`, `
 - **NUP** containers, whole or split into parts: `.nup.001`, `.nup.part1`, `.nup.aa`, `.nu0`, `Game.001.nup`, `Game.part1.nup`, or a folder of bare `00`, `01`, … files. It reads the NUP superblock, table of contents and package fact blocks (title, publisher, version, icon, NACP/NPDM) without reading the game's data.
 - **NSP** files, whole or split (`.nsp.001`, `.nsp.part1`). The title ID comes from the ticket name in the PFS0 header, or from `[0100…]` in the filename.
 - **Game card dumps (`.xci`)**, whole or split. A title ID is read from `[0100…]` in the filename or from the menu's cached `cache/<hash>.xcigames` file. Multi-game dumps cached by the menu are split into their games.
-- **Unpacked game folders** (`exefs/main` or `exefs.nsp` plus `romfs.bin`, `romfs/`, `rom32.map` or `romfs.map`). Metadata is read from `info.txt`, `direct.txt`, `exefs/main.npdm` and `control.nacp` / `control/control.nacp` (including Horizon OS 21+ compressed NACP). Folder icons (`icon.jpg`, `icon.png`, `icon_*.dat`) are picked up.
+- **Unpacked game folders** (`exefs/main` or `exefs.nsp` plus `romfs.bin`, `romfs/`, `rom32.map` or `romfs.map`). Metadata is read from `info.txt`, `direct.txt`, `exefs/main.npdm` and `control.nacp` / `control/control.nacp` (including Horizon OS 21+ compressed NACP). If none of those gives a real title, the tool also checks `cache/<title id>.nspfacts` and `cache/library.txt`, and ignores placeholder values such as `title=0100…` or bare numbers. When a folder named only by its title ID/number gets searched interactively, its chosen title is shown everywhere and written into its `info.txt` automatically so nx2-flow shows the real title too. Folder icons (`icon.jpg`, `icon.png`, `icon_*.dat`) are picked up.
 - Nested folders up to three levels below the games folder (as nx2-flow does). Hidden folders and asset folders (`covers`, `cache`, `styles`, `backgrounds`, `folders`, `metadata`, …) are skipped.
 - NSP updates (ID ending `800`) and DLC that belong to a base game in the same folder are folded into it so they don't produce stray entries.
 
@@ -138,6 +138,7 @@ When a game has no automatic GameTDB match and stdin/stdout are a terminal, the 
 
 ```text
 No GameTDB match for "Pokemon Pokopia" (0100f00d00000000).
+  Folder: 0100f00d00000000
   Game name to search GameTDB [Enter = skip, 's' = SteamGridDB, code:XXXXX = set code]: Pokemon Pokopia
   No GameTDB entries match "Pokemon Pokopia".
   Search SteamGridDB for "Pokemon Pokopia" instead? [Y/n]:
@@ -185,7 +186,7 @@ folders/
 metadata/
   index.json                      summary of every scanned title
   <title id>.json                 full record per game (local facts + GameTDB metadata + art status)
-  sgdb-matches.json               SteamGridDB game picks from interactive search (art key -> game id)
+  sgdb-matches.json               SteamGridDB game picks from interactive search (art key -> {"id", "name"})
 menu.cfg                          only edited with --offline-menu-cfg
 ```
 
@@ -265,7 +266,7 @@ Use `--offline` on the PC afterwards to run with no network requests at all, rel
 
 ### `--update-info-txt` (optional)
 
-For unpacked game folders only, this fills missing `title` and `publisher` (and `title_id` if absent) in the folder's `info.txt` from GameTDB. Existing non-empty values, comments and unknown keys are kept. This changes files inside your game folders, so it is off by default. For NSP files, `cache/<id>.nspfacts` is written automatically unless you pass `--no-nsp-facts`.
+For unpacked game folders only, this fills missing `title` and `publisher` (and `title_id` if absent) in the folder's `info.txt` from GameTDB. Existing non-empty values, comments and unknown keys are kept. This changes files inside your game folders, so it is off by default, with one exception: when a folder has no usable title at all (its name/title is only a title ID or number) and a match is chosen through interactive search, the chosen title is written to its `info.txt` automatically. For NSP files, `cache/<id>.nspfacts` is written automatically unless you pass `--no-nsp-facts`.
 
 ## Windows notes
 

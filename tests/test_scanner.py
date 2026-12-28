@@ -242,3 +242,45 @@ def test_layout_resolution_variants(tmp_path: Path):
     (data / "menu.cfg").write_text("games=../../outside\n", encoding="utf-8")
     layout = resolve_layout(root)
     assert layout.games_dir == (data / "games").resolve()
+
+
+def test_unnamed_folder_titles_use_cache_and_placeholder_detection(tmp_path: Path):
+    root = _card(tmp_path)
+    games = root / "nx2-flow" / "games"
+    layout = resolve_layout(root)
+    cache = layout.data_dir / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+
+    # Folder named by its title id, with no info.txt/NACP: only numbers until a cache names it.
+    make_game_folder(games / "0100eeee00000000", "0100eeee00000000", "", "", info=False)
+    found, _ = scan_games(layout)
+    game = next(g for g in found if g.title_id == "0100eeee00000000")
+    assert game.title == "0100eeee00000000" and game.title_unknown is True
+
+    (cache / "0100eeee00000000.nspfacts").write_text(
+        "size=123\ntitle=Cached Game\npublisher=Cached Publisher\nversion=1.2.3\n", encoding="utf-8"
+    )
+    found, _ = scan_games(layout)
+    game = next(g for g in found if g.title_id == "0100eeee00000000")
+    assert (game.title, game.publisher, game.version) == ("Cached Game", "Cached Publisher", "1.2.3")
+    assert game.title_unknown is False
+
+    # library.txt names a second folder when it has no nspfacts file.
+    make_game_folder(games / "0100eeee00000001", "0100eeee00000001", "", "", info=False)
+    (cache / "library.txt").write_text(
+        "/nx2-flow/games/Some.nup\t100\t0\t0100eeee00000001\tLibrary Title\tLibrary Pub\t9.9\tNUP archive\t\n",
+        encoding="utf-8",
+    )
+    found, _ = scan_games(layout)
+    game = next(g for g in found if g.title_id == "0100eeee00000001")
+    assert (game.title, game.publisher, game.version) == ("Library Title", "Library Pub", "9.9")
+
+    # A numeric value in info.txt is ignored in favour of a real folder name.
+    bad_info = make_game_folder(games / "Nice Folder Name", "0100eeee00000002", "", "", info=False)
+    (bad_info / "info.txt").write_text(
+        "title_id=0100eeee00000002\ntitle=0100eeee00000002\npublisher=Pub\n", encoding="utf-8"
+    )
+    found, _ = scan_games(layout)
+    game = next(g for g in found if g.title_id == "0100eeee00000002")
+    assert game.title == "Nice Folder Name" and game.own_title == ""
+    assert game.title_unknown is True  # placeholder title still needs repair in info.txt

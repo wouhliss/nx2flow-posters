@@ -517,12 +517,14 @@ def _pokopia_routes() -> dict:
     }
 
 
-def test_interactive_steamgriddb_search_for_unlisted_game(tmp_path: Path):
+def test_interactive_steamgriddb_search_for_unlisted_folder_game(tmp_path: Path):
     root, data, games_dir = _card(tmp_path)
     cache = tmp_path / "cache"
     write_tdb_cache(cache, TDB_ENTRIES)
     title_id = "0100f00d00000000"
-    (games_dir / "Pokemon Pokopia [0100f00d00000000].nsp").write_bytes(make_nsp(title_id))
+    # A folder game named by its title id, with no info.txt/NACP title: the bad
+    # case that used to show only numbers.
+    folder = make_game_folder(games_dir / title_id, title_id, "", "", info=False)
     routes = _pokopia_routes()
     answers = iter(["Pokemon Pokopia", "y", "", "1"])
     prompts: list[str] = []
@@ -533,30 +535,40 @@ def test_interactive_steamgriddb_search_for_unlisted_game(tmp_path: Path):
         return next(answers)
 
     http = FakeHttp(routes)
+    reporter = Reporter(quiet=True)
     report = run(
         _options(root, cache, jobs=1, interactive=True, sgdb_key="KEY", backgrounds=1),
         http=http,
-        reporter=Reporter(quiet=True),
+        reporter=reporter,
         input_fn=input_fn,
         output_fn=output.append,
     )
     assert report.matched == 0 and report.sgdb_matched == 1 and report.unmatched == []
+    assert any(f'No usable game title was found for "{title_id}"' in line for line in output)
+    assert any(f"Folder: {folder.name}" in line for line in output)
     assert any('No GameTDB entries match "Pokemon Pokopia"' in line for line in output)
     assert any("Pokemon Pokopia (id 777)" in line or "id 777" in line for line in output)
     assert any("Search SteamGridDB" in prompt for prompt in prompts)
+    assert any(line.startswith("[1/1] Pokemon Pokopia:") for line in reporter.messages)
     # Full artwork came from the chosen SteamGridDB game.
     assert _image(data / "covers" / "full" / f"{title_id}.jpg").size == (1294, 1000)
     assert _image(data / "covers" / f"{title_id}.jpg").size == (615, 1000)
     assert _image(data / "cache" / f"{title_id}.jpg").size == (256, 256)
     assert _image(data / "backgrounds" / title_id / "sgdb-3.jpg").size == (1920, 620)
-    # The choice was saved for next time; ids.txt has no GameTDB code.
+    # The folder's info.txt now carries a real title for nx2-flow's menu.
+    info = (folder / "info.txt").read_text(encoding="utf-8")
+    assert f"title_id={title_id}" in info and "title=Pokemon Pokopia" in info
+    assert report.info_updated == 1
+    # The choice (id and name) was saved for next time; ids.txt has no GameTDB code.
     saved = json.loads((data / "metadata" / "sgdb-matches.json").read_text(encoding="utf-8"))
-    assert saved == {title_id: 777}
+    assert saved == {title_id: {"id": 777, "name": "Pokemon Pokopia"}}
     assert not (data / "covers" / "ids.txt").exists()
     index = json.loads((data / "metadata" / "index.json").read_text(encoding="utf-8"))
     summary = index["games"][0]
+    assert summary["title"] == "Pokemon Pokopia"
     assert summary["sgdb_game_id"] == 777 and summary["gametdb_code"] is None
     record = json.loads((data / summary["file"]).read_text(encoding="utf-8"))
+    assert record["title"] == "Pokemon Pokopia"
     assert record["sgdb_game_id"] == 777 and record["gametdb"] is None
 
     # Next run reuses the saved choice without searching (and without prompting).
@@ -575,6 +587,9 @@ def test_interactive_steamgriddb_search_for_unlisted_game(tmp_path: Path):
     assert report2.sgdb_matched == 1 and report2.unmatched == []
     assert not any("/search/" in url for url, _ in http2.calls)
     assert _image(data / "backgrounds" / title_id / "sgdb-3.jpg").size == (1920, 620)
+    index2 = json.loads((data / "metadata" / "index.json").read_text(encoding="utf-8"))
+    assert index2["games"][0]["title"] == "Pokemon Pokopia"
+    assert (folder / "info.txt").read_text(encoding="utf-8") == info
 
 
 def test_interactive_skip_and_unavailable_steamgriddb(tmp_path: Path):
@@ -602,3 +617,47 @@ def test_interactive_skip_and_unavailable_steamgriddb(tmp_path: Path):
     assert any("SteamGridDB search is unavailable" in line and "no SteamGridDB API key" in line for line in output)
     assert any("Skipped" in line for line in output)
     assert not (data / "covers" / "ids.txt").exists()
+
+
+def test_numeric_folder_game_interactive_tdb_pick_writes_real_title(tmp_path: Path):
+    root, data, games_dir = _card(tmp_path)
+    cache = tmp_path / "cache"
+    write_tdb_cache(cache, TDB_ENTRIES)
+    title_id = "0100f00d00000000"
+    folder = make_game_folder(games_dir / title_id, title_id, "", "", info=False)
+    answers = iter(["fresh game", "1"])
+    output: list[str] = []
+
+    def input_fn(prompt: str) -> str:
+        return next(answers)
+
+    skip = {"wrap", "front", "icon", "background", "folder-pictures"}
+    reporter = Reporter(quiet=True)
+    report = run(
+        _options(root, cache, jobs=1, interactive=True, skip=skip),
+        http=FakeHttp({}),
+        reporter=reporter,
+        input_fn=input_fn,
+        output_fn=output.append,
+    )
+    assert report.matched == 1 and report.unmatched == []
+    assert any(f'No usable game title was found for "{title_id}"' in line for line in output)
+    assert any(f"Folder: {folder.name}" in line for line in output)
+    assert any(line.startswith("[1/1] Fresh Game:") for line in reporter.messages)
+    assert report.info_updated == 1
+    info = (folder / "info.txt").read_text(encoding="utf-8")
+    assert f"title_id={title_id}" in info
+    assert "title=Fresh Game" in info and "publisher=TDB Publisher" in info
+    index = json.loads((data / "metadata" / "index.json").read_text(encoding="utf-8"))
+    assert index["games"][0]["title"] == "Fresh Game"
+    assert index["games"][0]["gametdb_match"] == "manual-search"
+
+    # The repaired info.txt makes the next non-interactive run match by itself.
+    report2 = run(
+        _options(root, cache, jobs=1, interactive=False, skip=skip),
+        http=FakeHttp({}),
+        reporter=Reporter(quiet=True),
+    )
+    assert report2.matched == 1 and report2.unmatched == []
+    assert report2.results[0].target.match_method in ("gametdb-name", "ids.txt")
+    assert (folder / "info.txt").read_text(encoding="utf-8") == info
