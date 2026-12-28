@@ -209,3 +209,20 @@ def test_load_gametdb_rejects_non_zip(tmp_path: Path):
     http = FakeHttp({"https://www.gametdb.com/switchtdb.zip?LANG=EN": b"<html>nope</html>"})
     with pytest.raises(GameTDBError):
         load_gametdb(cache, http)
+
+
+def test_search_ranks_titles_codes_and_typos():
+    assert [g.code for g in TDB.search("zelda breath")] == ["AAAAA"]
+    assert [g.code for g in TDB.search("breath of the wild")][0] == "AAAAA"
+    assert {g.code for g in TDB.search("violet")[:2]} == {"POKMA", "POKPA"}
+    assert [g.code for g in TDB.search("ゼルダ")][0] == "JPGAA"
+    assert [g.code for g in TDB.search("aaaaa")][0] == "AAAAA"  # exact code
+    assert [g.code for g in TDB.search("aaaa")][0] == "AAAAA"  # code prefix
+    shared = [g.code for g in TDB.search("shared")]
+    assert set(shared[:2]) == {"DUPAA", "DUPAB"}
+    # A small typo still finds the game.
+    assert [g.code for g in TDB.search("The Legend of Zelda: Breath of the Wld")][0] == "AAAAA"
+    assert TDB.search("") == []
+    assert TDB.search("   ") == []
+    assert TDB.search("zzzzqqqqxxxx") == []
+    assert len(TDB.search("a", limit=2)) <= 2

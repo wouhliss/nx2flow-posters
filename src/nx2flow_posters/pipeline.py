@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 import threading
@@ -113,6 +114,7 @@ class Options:
     nsp_facts: bool = True
     folder_pictures: bool = True
     offline_menu_cfg: bool = False
+    interactive: bool = False
     jobs: int = 4
     quiet: bool = False
     verbose: bool = False
@@ -129,8 +131,9 @@ class Target:
     games: list[Game]
     primary: Game
     code: str = ""
-    match_method: str = ""  # assigned, ids.txt, gametdb-name, ""
+    match_method: str = ""  # assigned, ids.txt, gametdb-name, manual-search, manual, sgdb-search, ""
     persist_code: bool = False
+    sgdb_game_id: int | None = None
 
     @property
     def has_id(self) -> bool:
@@ -151,6 +154,7 @@ class RunReport:
     games_found: int = 0
     targets: int = 0
     matched: int = 0
+    sgdb_matched: int = 0
     unmatched: list[str] = field(default_factory=list)
     art_downloaded: int = 0
     art_kept: int = 0
@@ -249,7 +253,13 @@ def _target_priority(game: Game) -> tuple[int, int, int]:
     return form_order, informative, 0
 
 
-def _build_targets(games: list[Game], existing_ids: dict[str, str], options: Options, db: GameTDB) -> tuple[list[Target], dict[str, str], dict[str, str]]:
+def _build_targets(
+    games: list[Game],
+    existing_ids: dict[str, str],
+    options: Options,
+    db: GameTDB,
+    sgdb_matches: dict[str, int] | None = None,
+) -> tuple[list[Target], dict[str, str], dict[str, str]]:
     """Group games by title id, assign GameTDB codes. Returns targets and id-map updates."""
     id_assign: dict[str, str] = {}
     title_assign: list[tuple[set[str], str]] = []
@@ -328,6 +338,9 @@ def _build_targets(games: list[Game], existing_ids: dict[str, str], options: Opt
         if title_id and code:
             key_for_id[title_id.lower()] = key
 
+        known_sgdb = None
+        if sgdb_matches:
+            known_sgdb = sgdb_matches.get(art_id) or sgdb_matches.get(art_id.lower())
         targets.append(Target(
             index=order,
             key=key,
@@ -340,6 +353,7 @@ def _build_targets(games: list[Game], existing_ids: dict[str, str], options: Opt
             code=code,
             match_method=method,
             persist_code=persist,
+            sgdb_game_id=known_sgdb,
         ))
 
     # Existing id lines as given (so working files with uppercase keys stay).
@@ -392,6 +406,7 @@ class _Context:
     http: HttpClient
     reporter: Reporter
     sgdb: SgdbRuntime
+    sgdb_matches: dict[str, int] = field(default_factory=dict)
 
     @property
     def data_dir(self) -> Path:
@@ -443,11 +458,15 @@ def _sgdb_bundle(ctx: _Context, target: Target, needed: set[str]) -> SgdbBundle:
     client = ctx.sgdb.check()
     if client is None:
         return SgdbBundle()
-    try:
-        candidates = client.candidate_ids(target.titles)
-    except SgdbError as exc:
-        _note_sgdb_error(ctx, exc)
-        return SgdbBundle()
+    if target.sgdb_game_id:
+        # A game picked by the user in the interactive search: use it alone.
+        candidates = [target.sgdb_game_id]
+    else:
+        try:
+            candidates = client.candidate_ids(target.titles)
+        except SgdbError as exc:
+            _note_sgdb_error(ctx, exc)
+            return SgdbBundle()
     for game_id in candidates:
         if ctx.sgdb.check() is None:
             return SgdbBundle()
@@ -784,7 +803,12 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
 
 
 def _process_target(ctx: _Context, target: Target) -> TargetResult:
-    result = TargetResult(target=target, art={}, gametdb=ctx.db.get(target.code) if target.code else None)
+    result = TargetResult(
+        target=target,
+        art={},
+        gametdb=ctx.db.get(target.code) if target.code else None,
+        sgdb_game_id=target.sgdb_game_id,
+    )
     try:
         _process_art(ctx, target, result)
     except Exception as exc:  # Keep one bad game from stopping the batch.
@@ -840,6 +864,7 @@ def _full_record(result: TargetResult, generated_at: str) -> dict[str, Any]:
         "release_date": tdb.release_date if tdb else "",
         "gametdb_code": target.code or None,
         "gametdb_match": target.match_method or None,
+        "sgdb_game_id": result.sgdb_game_id,
         "gametdb": tdb.metadata() if tdb is not None else None,
         "art": result.art,
         "sources": local["sources"],
@@ -885,6 +910,7 @@ def _write_metadata(ctx: _Context, results: list[TargetResult]) -> int:
             "genres": record["genres"],
             "gametdb_code": target.code or None,
             "gametdb_match": target.match_method or None,
+            "sgdb_game_id": result.sgdb_game_id,
             "art": {
                 "wrap": bool((art.get("wrap") or {}).get("file")),
                 "front": bool((art.get("front") or {}).get("file")),
@@ -911,8 +937,6 @@ def _write_metadata(ctx: _Context, results: list[TargetResult]) -> int:
 
 
 def _json_text(value: Any) -> str:
-    import json
-
     return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
 
 
@@ -1120,20 +1144,229 @@ def _status_summary(result: TargetResult) -> str:
             parts.append("background FAILED")
     if not parts:
         if not result.target.code:
-            return "no GameTDB match"
+            return "matched on SteamGridDB, no changes" if result.sgdb_game_id else "no GameTDB match"
         return "no changes"
     return ", ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Interactive search for games GameTDB did not match automatically
+
+SGDB_MATCHES_FILE = "sgdb-matches.json"
+
+
+def _sgdb_matches_path(data_dir: Path) -> Path:
+    return data_dir / "metadata" / SGDB_MATCHES_FILE
+
+
+def _load_sgdb_matches(data_dir: Path) -> dict[str, int]:
+    """Saved SteamGridDB picks: ``{art key: game id}`` (tolerates older wrapper objects)."""
+    try:
+        raw = json.loads(_sgdb_matches_path(data_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for key, value in raw.items():
+        if isinstance(value, dict):
+            value = value.get("id")
+        try:
+            game_id = int(value)
+        except (TypeError, ValueError):
+            continue
+        if game_id > 0:
+            out[str(key)] = game_id
+    return out
+
+
+def _save_sgdb_match(data_dir: Path, key: str, game_id: int) -> None:
+    matches = _load_sgdb_matches(data_dir)
+    matches[str(key)] = int(game_id)
+    atomic_write_text(_sgdb_matches_path(data_dir), _json_text(matches))
+
+
+def _sgdb_unavailable_reason(ctx: _Context) -> str:
+    if ctx.options.offline:
+        return "offline mode"
+    if not ctx.options.sgdb_key:
+        return "no SteamGridDB API key (pass --sgdb-key, or set STEAMGRIDDB_API_KEY / SGDB_KEY)"
+    return ctx.sgdb.fatal or "SteamGridDB is unavailable"
+
+
+def _interactive_sgdb(ctx: _Context, target: Target, ask: Any, say: Any, *, default_name: str = "") -> bool:
+    """Prompt for a SteamGridDB name, list matches and remember the pick. True if one was chosen."""
+    client = ctx.sgdb.check()
+    if client is None:
+        say(f"  SteamGridDB search is unavailable ({_sgdb_unavailable_reason(ctx)}).")
+        return False
+    default = (default_name or target.title).strip()
+    pending_name: str | None = None
+    while True:
+        if pending_name is not None:
+            name = pending_name
+            pending_name = None
+        else:
+            answer = ask(f"  SteamGridDB game name [{default}]: ")
+            if answer is None:
+                return False
+            name = answer.strip() or default
+        if not name:
+            say("  Skipped.")
+            return False
+        try:
+            results = client.search(name)[:10]
+        except SgdbError as exc:
+            _note_sgdb_error(ctx, exc)
+            say(f"  SteamGridDB search failed: {exc}")
+            return False
+        if not results:
+            say(f'  SteamGridDB has no game called "{name}". Try another name, or press Enter to skip.')
+            continue
+        say(f'  SteamGridDB matches for "{name}":')
+        for number, game in enumerate(results, 1):
+            year = f" ({game.release_year})" if game.release_year else ""
+            verified = " [verified]" if game.verified else ""
+            say(f"  {number:>2}. {game.name}{year} — id {game.id}{verified}")
+        choice = ask("  Choose 1-10, enter another name, or press Enter to skip: ")
+        if choice is None:
+            return False
+        choice = choice.strip()
+        if not choice:
+            say("  Skipped.")
+            return False
+        if choice.isdigit():
+            number = int(choice)
+            if 1 <= number <= len(results):
+                picked = results[number - 1]
+                target.sgdb_game_id = picked.id
+                ctx.sgdb_matches[target.art_id] = picked.id
+                try:
+                    _save_sgdb_match(ctx.data_dir, target.art_id, picked.id)
+                    say(f"  Using SteamGridDB: {picked.name} (id {picked.id}). Saved for this game.")
+                except OSError as exc:
+                    say(f"  Using SteamGridDB: {picked.name} (id {picked.id}). (Could not save the choice: {exc})")
+                return True
+            say(f"  Choose a number from 1 to {len(results)}.")
+            continue
+        pending_name = choice
+
+
+def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn: Any) -> None:
+    """Ask for a game name, search GameTDB (then SteamGridDB), and apply the user's pick."""
+
+    def say(text: str = "") -> None:
+        output_fn(text)
+
+    def ask(prompt: str) -> str | None:
+        try:
+            return input_fn(prompt)
+        except (EOFError, KeyboardInterrupt):
+            return None
+
+    title_id = f" ({target.title_id})" if target.title_id else ""
+    say("")
+    say(f'No GameTDB match for "{target.title}"{title_id}.')
+    pending: str | None = None
+    while True:
+        if pending is not None:
+            query = pending
+            pending = None
+        else:
+            answer = ask("  Game name to search GameTDB [Enter = skip, 's' = SteamGridDB, code:XXXXX = set code]: ")
+            if answer is None:
+                return
+            query = answer.strip()
+        if not query:
+            say("  Skipped.")
+            return
+        lowered = query.lower()
+        if lowered in ("s", "sgdb", "steamgriddb", "!"):
+            if _interactive_sgdb(ctx, target, ask, say, default_name=target.title):
+                return
+            continue
+        if lowered.startswith("code:"):
+            code = query.split(":", 1)[1].strip().upper()
+            if not _SAFE_CODE_RE.match(code):
+                say("  That is not a GameTDB code (1-16 letters or digits).")
+                continue
+            target.code = code
+            target.match_method = "manual"
+            target.persist_code = target.has_id
+            found = ctx.db.get(code)
+            if found is not None:
+                say(f"  Using [{found.code}] {found.title}.")
+            else:
+                say(f"  Note: [{code}] is not in the cached GameTDB list; artwork will still be requested under that code.")
+            return
+
+        results = ctx.db.search(query, limit=10)
+        if not results:
+            say(f'  No GameTDB entries match "{query}".')
+            if ctx.sgdb.check() is not None:
+                answer = ask(f'  Search SteamGridDB for "{query}" instead? [Y/n]: ')
+                if answer is None:
+                    return
+                if answer.strip().lower() in ("", "y", "yes"):
+                    if _interactive_sgdb(ctx, target, ask, say, default_name=query):
+                        return
+            else:
+                say(f"  SteamGridDB search is unavailable ({_sgdb_unavailable_reason(ctx)}).")
+                say("  Try another name, code:XXXXX, or press Enter to skip.")
+            continue
+
+        say(f'  GameTDB matches for "{query}":')
+        for number, game in enumerate(results, 1):
+            extras: list[str] = []
+            if game.region:
+                extras.append(game.region)
+            if game.publisher:
+                extras.append(game.publisher)
+            if game.release_date:
+                extras.append(game.release_date[:4])
+            suffix = " — " + ", ".join(extras) if extras else ""
+            say(f"  {number:>2}. [{game.code}] {game.title}{suffix}")
+        choice = ask("  Choose 1-10, enter another name, 's' SteamGridDB, code:XXXXX, or press Enter to skip: ")
+        if choice is None:
+            return
+        choice = choice.strip()
+        if not choice:
+            say("  Skipped.")
+            return
+        if choice.isdigit():
+            number = int(choice)
+            if 1 <= number <= len(results):
+                picked = results[number - 1]
+                target.code = picked.code
+                target.match_method = "manual-search"
+                target.persist_code = target.has_id
+                say(f"  Using [{picked.code}] {picked.title}.")
+                return
+            say(f"  Choose a number from 1 to {len(results)}.")
+            continue
+        pending = choice
 
 
 # ---------------------------------------------------------------------------
 # Main entry point
 
 
-def run(options: Options, *, http: HttpClient | None = None, reporter: Reporter | None = None) -> RunReport:
-    """Run scan + download + metadata. Network and reporting are injectable for tests."""
+def run(
+    options: Options,
+    *,
+    http: HttpClient | None = None,
+    reporter: Reporter | None = None,
+    input_fn: Any = None,
+    output_fn: Any = None,
+) -> RunReport:
+    """Run scan + download + metadata. Network, prompts and reporting are injectable for tests."""
     layout = options.layout
     report = RunReport()
     reporter = reporter or Reporter(quiet=options.quiet, verbose=options.verbose)
+    if input_fn is None:
+        input_fn = input
+    if output_fn is None:
+        output_fn = reporter.always
     if options.jobs < 1:
         options.jobs = 1
     if options.backgrounds < 1:
@@ -1184,9 +1417,9 @@ def run(options: Options, *, http: HttpClient | None = None, reporter: Reporter 
         report.targets = 0
         return report
 
-    targets, id_updates, _ = _build_targets(games, existing_ids, options, db)
+    sgdb_matches = _load_sgdb_matches(data_dir)
+    targets, id_updates, _ = _build_targets(games, existing_ids, options, db, sgdb_matches)
     report.targets = len(targets)
-    report.unmatched = [t.title for t in targets if not t.code]
     matched = sum(1 for t in targets if t.code)
     report.matched = matched
     reporter.info(f"Found {len(games)} game entr{'y' if len(games) == 1 else 'ies'} in {len(targets)} title group{'s' if len(targets) != 1 else ''}; {matched} matched on GameTDB.")
@@ -1199,7 +1432,29 @@ def run(options: Options, *, http: HttpClient | None = None, reporter: Reporter 
     elif not options.sgdb_key and any(k not in options.skip for k in ("wrap", "front", "icon", "background")) and not options.offline:
         reporter.detail("No SteamGridDB key: only GameTDB artwork is downloaded (no backgrounds or SGDB fallbacks).")
 
-    ctx = _Context(options, layout, db, http, reporter, SgdbRuntime(sgdb_client, reporter))
+    ctx = _Context(options, layout, db, http, reporter, SgdbRuntime(sgdb_client, reporter), sgdb_matches)
+
+    # ---- Interactive search for games that have no GameTDB code. ----
+    pending_search = [t for t in targets if not t.code and t.sgdb_game_id is None]
+    if pending_search and options.interactive:
+        reporter.info(
+            f"{len(pending_search)} game{' has' if len(pending_search) == 1 else 's have'} no GameTDB match; "
+            "asking for a search name..."
+        )
+        for target in pending_search:
+            _interactive_resolve(ctx, target, input_fn, output_fn)
+            if target.code and target.has_id:
+                id_updates[target.title_id.lower()] = target.code
+            if target.code:
+                reporter.info(f"  {target.title}: matched GameTDB [{target.code}]")
+            elif target.sgdb_game_id:
+                reporter.info(f"  {target.title}: matched SteamGridDB id {target.sgdb_game_id}")
+            else:
+                reporter.info(f"  {target.title}: left unmatched")
+    elif pending_search and not options.interactive:
+        reporter.detail("No interactive search for unmatched games (run in a terminal or pass --interactive).")
+    report.matched = sum(1 for t in targets if t.code)
+
     total = len(targets)
     done = 0
     results: list[TargetResult] = []
@@ -1253,6 +1508,10 @@ def run(options: Options, *, http: HttpClient | None = None, reporter: Reporter 
             report.art_kept += len(bg.get("files") or [])
         elif bg.get("status") == "failed":
             report.art_failed += 1
+
+    report.matched = sum(1 for r in results if r.target.code)
+    report.sgdb_matched = sum(1 for r in results if not r.target.code and r.sgdb_game_id)
+    report.unmatched = [r.target.title for r in results if not r.target.code and not r.sgdb_game_id]
 
     # ---- Write covers/ids.txt (manual keys preserved; new matches added). ----
     if id_updates:

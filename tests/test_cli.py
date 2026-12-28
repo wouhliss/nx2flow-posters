@@ -108,3 +108,9 @@ def test_cli_card_mode_and_offline_menu_cfg(tmp_path: Path, capsys):
     assert "games=/nx2-flow/games" in cfg
     summary = json.loads((data / "metadata" / "index.json").read_text(encoding="utf-8"))
     assert summary["game_count"] == 1
+
+
+def test_interactive_flag_defaults():
+    parser = build_parser()
+    assert parser.parse_args([]).interactive is True
+    assert parser.parse_args(["--no-interactive"]).interactive is False

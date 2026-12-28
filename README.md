@@ -9,6 +9,7 @@ It runs on **Windows, Linux and macOS** with Python 3.10+ and [Pillow](https://p
 - **Backgrounds** from SteamGridDB (optional, needs a free API key): `backgrounds/<title id>/sgdb-<id>.jpg`, resized for the menu.
 - **Metadata** from GameTDB: titles, publisher, developer, release date, genres, players, ratings, descriptions and localized titles stored as JSON in `metadata/`; plus `cache/<id>.nspfacts` so nx2-flow shows clean title/publisher for NSP files without console keys, and optional `info.txt` filling for unpacked game folders.
 - **Offline name index** `covers/gametdb-names.txt` in the menu's own format.
+- **Interactive search for unmatched games**: when no GameTDB entry is found automatically, the tool asks you for a game name, lists matching GameTDB entries to choose from, and offers a SteamGridDB search when GameTDB has no entry at all. Your picks are saved so you are not asked again.
 - **View folder pictures** for folders defined in `views.txt` (`folders/<folder name>.png`).
 - Optional `--offline-menu-cfg` to switch `menu.cfg` to offline-only cover behaviour.
 
@@ -110,7 +111,7 @@ export STEAMGRIDDB_API_KEY="your-key"      # PowerShell: $env:STEAMGRIDDB_API_KE
 ./nx2posters /media/SD/nx2-flow/games --offline-menu-cfg
 ```
 
-The tool prints progress per game and a summary at the end. Unmatched games are listed with a hint; the rest of the library is still processed.
+The tool prints progress per game and a summary at the end. When a game has no automatic GameTDB match and you are running in a terminal, it asks you for a name to search (see below). In scripts or non-interactive runs, unmatched games are listed with a hint and the rest of the library is still processed.
 
 ## What it scans
 
@@ -131,7 +132,25 @@ GameTDB's public Switch list (`switchtdb.zip`) needs **no key**. It is downloade
 
 Each game title is matched against every GameTDB name (all locale titles and the database name), using a normalized key that ignores case, punctuation, accents and trademarks (`™`, `®`), treats `&` and `and` alike, and supports non-Latin titles such as Japanese. When several GameTDB codes share a name, region-free/US entries are preferred.
 
-If a title doesn't match:
+### Interactive search for unmatched games
+
+When a game has no automatic GameTDB match and stdin/stdout are a terminal, the tool stops and asks for a **game name to search**:
+
+```text
+No GameTDB match for "Pokemon Pokopia" (0100f00d00000000).
+  Game name to search GameTDB [Enter = skip, 's' = SteamGridDB, code:XXXXX = set code]: Pokemon Pokopia
+  No GameTDB entries match "Pokemon Pokopia".
+  Search SteamGridDB for "Pokemon Pokopia" instead? [Y/n]:
+```
+
+- Typing a name searches the local GameTDB list (partial names, word order, accents and small typos are handled), shows up to 10 numbered candidates with code, region, publisher and year, and lets you pick one. The choice is saved to `covers/ids.txt`, so later runs match automatically.
+- If GameTDB has no matching entry, the tool offers to search **SteamGridDB** instead (needs an API key and a connection; not available with `--offline`). Pick a numbered result and it is saved in `metadata/sgdb-matches.json`; artwork is downloaded from that SteamGridDB game and later runs reuse the pick without asking or searching again.
+- You can also enter `code:XXXXX` to set a GameTDB code by hand, `s` to go straight to SteamGridDB, or press Enter to skip the game.
+- `--no-interactive` disables the prompts. When input is piped or run from a script, prompts are skipped automatically.
+
+A newly released game can be missing from GameTDB altogether. For example, GameTDB's Switch list has no **Pokémon Pokopia** entry at the time of writing: searching GameTDB finds nothing, so the SteamGridDB fallback is the way to get its poster, icon and backgrounds. `--refresh-gametdb` fetches GameTDB's latest list in case an entry has been added since the cache was made.
+
+If a title doesn't match and you prefer the command line:
 
 ```bash
 # Assign by game title or directly by 16-hex title ID (repeatable)
@@ -166,6 +185,7 @@ folders/
 metadata/
   index.json                      summary of every scanned title
   <title id>.json                 full record per game (local facts + GameTDB metadata + art status)
+  sgdb-matches.json               SteamGridDB game picks from interactive search (art key -> game id)
 menu.cfg                          only edited with --offline-menu-cfg
 ```
 
@@ -191,6 +211,7 @@ Image shapes follow nx2-flow's companion app: wraps are 1294×1000 (front 615 + 
       "genres": ["action", "adventure", "role-playing"],
       "gametdb_code": "AAAAA",
       "gametdb_match": "gametdb-name",
+      "sgdb_game_id": null,
       "art": {"wrap": true, "front": true, "icon": true, "backgrounds": 1},
       "file": "metadata/01007ef00011e000.json"
     }
@@ -198,7 +219,7 @@ Image shapes follow nx2-flow's companion app: wraps are 1294×1000 (front 615 + 
 }
 ```
 
-Each per-game file contains the local scan facts (`sources`, `local_title`, `version`, `publisher`), the full `gametdb` object (including `synopsis` and `locales`), per-art status (`downloaded` / `existing` / `missing` / `failed` / `skipped` with relative file paths) and any errors for that game. Records are written even for unmatched games, with `gametdb: null`.
+Each per-game file contains the local scan facts (`sources`, `local_title`, `version`, `publisher`), the full `gametdb` object (including `synopsis` and `locales`), `sgdb_game_id` when a SteamGridDB game was chosen, per-art status (`downloaded` / `existing` / `missing` / `failed` / `skipped` with relative file paths) and any errors for that game. Records are written even for unmatched games, with `gametdb: null`. `gametdb_match` is `gametdb-name`, `ids.txt`, `assigned`, `manual-search` (interactive GameTDB pick) or `manual` (typed code).
 
 ## How existing files are treated
 
@@ -209,6 +230,7 @@ Each per-game file contains the local scan facts (`sources`, `local_title`, `ver
 - `--backgrounds N` (default 1) sets how many SteamGridDB heroes to save per game; `--no-backgrounds` disables that entirely.
 - `--quality high|medium|low` chooses which GameTDB picture sizes are tried first (`coverfullHQ` → `coverfullM` → `coverfull`; `coverHQ` → `coverM` → `cover`). High is the default and matches nx2-flow's Switch 2 default.
 - `--region auto|US|EN|JA|KO|FR|DE|ES|IT|NL|PT|RU|AU|ZH` tries a GameTDB region first. `auto` follows the code, as the menu does.
+- `--interactive` / `--no-interactive` controls the name-search prompts for unmatched games. Interactive prompts are on by default when running in a terminal and skipped automatically when input is piped.
 - `--jobs N` processes N games in parallel (default 4).
 
 ## SteamGridDB (optional)
@@ -257,7 +279,8 @@ For unpacked game folders only, this fills missing `title` and `publisher` (and 
 
 - Only the **Switch** GameTDB list (`switchtdb.zip`) is used. 3DS, Wii, GameCube, DS and other plugin sites are not downloaded.
 - XCI files contain no plaintext title ID; provide `[0100…]` in the filename or let nx2-flow's `cache/<hash>.xcigames` cache identify them. Without either, only a name-based SteamGridDB background could be filed (under the file's name).
-- Name matching is exact after normalization. Scene release tags or heavily edited titles may not match; use `--assign` or `ids.txt`.
+- Automatic name matching is exact after normalization. Scene release tags or heavily edited titles may not match; use the interactive search, `--assign` or `ids.txt`.
+- A game absent from GameTDB (for example Pokémon Pokopia in the current list) cannot get GameTDB metadata or a GameTDB code; choose a SteamGridDB search result instead, or add a `code:XXXXX` if one becomes available.
 - A generic square crop of the front cover is used as an icon only when no real icon is available (no folder/NUP icon, no SteamGridDB square/icon). It is valid for the menu, not always as pretty as the real icon.
 - `--update-info-txt` and the metadata JSON do not make nx2-flow display synopses/genres: those are stored for other tools; nx2-flow's own views show title, publisher, version, art and backgrounds.
 - Homebrew and plugin games are out of scope.

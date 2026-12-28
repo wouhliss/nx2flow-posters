@@ -444,3 +444,161 @@ def test_empty_games_folder(tmp_path: Path):
 
     def boom(*args, **kwargs):
         raise AssertionError("offline run must not touch HTTP")
+
+
+def _sgdb_json(payload) -> Response:
+    return Response(status=200, body=json.dumps({"success": True, "data": payload}).encode("utf-8"))
+
+
+def test_interactive_game_tdb_search_saves_choice(tmp_path: Path):
+    root, data, games_dir = _card(tmp_path)
+    cache = tmp_path / "cache"
+    write_tdb_cache(cache, TDB_ENTRIES)
+    title_id = "0100f00d00000000"
+    (games_dir / "Unknown Adventure [0100f00d00000000].nsp").write_bytes(make_nsp(title_id))
+
+    answers = iter(["fresh game", "1"])
+    prompts: list[str] = []
+    output: list[str] = []
+
+    def input_fn(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(answers)
+
+    skip = {"wrap", "front", "icon", "background", "folder-pictures"}
+    report = run(
+        _options(root, cache, jobs=1, interactive=True, skip=skip),
+        http=FakeHttp({}),
+        reporter=Reporter(quiet=True),
+        input_fn=input_fn,
+        output_fn=output.append,
+    )
+    assert report.matched == 1 and report.sgdb_matched == 0 and report.unmatched == []
+    result = report.results[0]
+    assert result.target.code == "FRESH" and result.target.match_method == "manual-search"
+    assert "0100f00d00000000=FRESH" in (data / "covers" / "ids.txt").read_text(encoding="utf-8")
+    assert any("No GameTDB match" in line and "Unknown Adventure" in line for line in output)
+    assert any("[FRESH] Fresh Game" in line for line in output)
+    assert "Game name to search GameTDB" in prompts[0]
+    assert "Choose 1-10" in prompts[1]
+
+    index = json.loads((data / "metadata" / "index.json").read_text(encoding="utf-8"))
+    summary = index["games"][0]
+    assert summary["gametdb_code"] == "FRESH" and summary["gametdb_match"] == "manual-search"
+    record = json.loads((data / summary["file"]).read_text(encoding="utf-8"))
+    assert record["title"] == "Fresh Game"
+    assert record["gametdb"]["synopsis"] == "A freshly matched game."
+
+
+def _pokopia_routes() -> dict:
+    cover = image_bytes(600, 900, (200, 60, 30), fmt="PNG")
+    square = image_bytes(512, 512, (60, 200, 60), fmt="PNG")
+    hero = image_bytes(1920, 620, (40, 60, 200), fmt="JPEG")
+    logo = image_bytes(400, 150, (255, 255, 255), fmt="PNG", alpha=255)
+    search_url = f"{SGDB_BASE}/search/autocomplete/{urllib.parse.quote('Pokemon Pokopia', safe='')}"
+    return {
+        search_url: _sgdb_json([{"id": 777, "name": "Pokemon Pokopia", "verified": True}]),
+        f"{SGDB_BASE}/grids/game/777?dimensions=600x900,660x930&types=static&nsfw=false": _sgdb_json([
+            {"id": 1, "url": "https://cdn.example/pokopia-cover.png", "width": 600, "height": 900, "score": 9, "mime": "image/png"},
+        ]),
+        f"{SGDB_BASE}/grids/game/777?dimensions=512x512,1024x1024&types=static&nsfw=false": _sgdb_json([
+            {"id": 2, "url": "https://cdn.example/pokopia-square.png", "width": 512, "height": 512, "score": 9, "mime": "image/png"},
+        ]),
+        f"{SGDB_BASE}/heroes/game/777?types=static&nsfw=false&humor=false&mimes=image/jpeg,image/png": _sgdb_json([
+            {"id": 3, "url": "https://cdn.example/pokopia-hero.jpg", "width": 1920, "height": 620, "score": 9, "mime": "image/jpeg"},
+        ]),
+        f"{SGDB_BASE}/logos/game/777?types=static&nsfw=false": _sgdb_json([
+            {"id": 4, "url": "https://cdn.example/pokopia-logo.png", "width": 400, "height": 150, "score": 9, "mime": "image/png"},
+        ]),
+        "https://cdn.example/pokopia-cover.png": cover,
+        "https://cdn.example/pokopia-square.png": square,
+        "https://cdn.example/pokopia-hero.jpg": hero,
+        "https://cdn.example/pokopia-logo.png": logo,
+    }
+
+
+def test_interactive_steamgriddb_search_for_unlisted_game(tmp_path: Path):
+    root, data, games_dir = _card(tmp_path)
+    cache = tmp_path / "cache"
+    write_tdb_cache(cache, TDB_ENTRIES)
+    title_id = "0100f00d00000000"
+    (games_dir / "Pokemon Pokopia [0100f00d00000000].nsp").write_bytes(make_nsp(title_id))
+    routes = _pokopia_routes()
+    answers = iter(["Pokemon Pokopia", "y", "", "1"])
+    prompts: list[str] = []
+    output: list[str] = []
+
+    def input_fn(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(answers)
+
+    http = FakeHttp(routes)
+    report = run(
+        _options(root, cache, jobs=1, interactive=True, sgdb_key="KEY", backgrounds=1),
+        http=http,
+        reporter=Reporter(quiet=True),
+        input_fn=input_fn,
+        output_fn=output.append,
+    )
+    assert report.matched == 0 and report.sgdb_matched == 1 and report.unmatched == []
+    assert any('No GameTDB entries match "Pokemon Pokopia"' in line for line in output)
+    assert any("Pokemon Pokopia (id 777)" in line or "id 777" in line for line in output)
+    assert any("Search SteamGridDB" in prompt for prompt in prompts)
+    # Full artwork came from the chosen SteamGridDB game.
+    assert _image(data / "covers" / "full" / f"{title_id}.jpg").size == (1294, 1000)
+    assert _image(data / "covers" / f"{title_id}.jpg").size == (615, 1000)
+    assert _image(data / "cache" / f"{title_id}.jpg").size == (256, 256)
+    assert _image(data / "backgrounds" / title_id / "sgdb-3.jpg").size == (1920, 620)
+    # The choice was saved for next time; ids.txt has no GameTDB code.
+    saved = json.loads((data / "metadata" / "sgdb-matches.json").read_text(encoding="utf-8"))
+    assert saved == {title_id: 777}
+    assert not (data / "covers" / "ids.txt").exists()
+    index = json.loads((data / "metadata" / "index.json").read_text(encoding="utf-8"))
+    summary = index["games"][0]
+    assert summary["sgdb_game_id"] == 777 and summary["gametdb_code"] is None
+    record = json.loads((data / summary["file"]).read_text(encoding="utf-8"))
+    assert record["sgdb_game_id"] == 777 and record["gametdb"] is None
+
+    # Next run reuses the saved choice without searching (and without prompting).
+    routes2 = dict(routes)
+    routes2[f"{SGDB_BASE}/search/autocomplete/{urllib.parse.quote('Pokemon Pokopia', safe='')}"] = AssertionError(
+        "saved SteamGridDB choice should skip the search"
+    )
+    http2 = FakeHttp(routes2)
+    report2 = run(
+        _options(root, cache, jobs=1, interactive=False, sgdb_key="KEY", backgrounds=1),
+        http=http2,
+        reporter=Reporter(quiet=True),
+        input_fn=lambda prompt: (_ for _ in ()).throw(AssertionError("should not prompt")),
+        output_fn=lambda line: None,
+    )
+    assert report2.sgdb_matched == 1 and report2.unmatched == []
+    assert not any("/search/" in url for url, _ in http2.calls)
+    assert _image(data / "backgrounds" / title_id / "sgdb-3.jpg").size == (1920, 620)
+
+
+def test_interactive_skip_and_unavailable_steamgriddb(tmp_path: Path):
+    root, data, games_dir = _card(tmp_path)
+    cache = tmp_path / "cache"
+    write_tdb_cache(cache, TDB_ENTRIES)
+    title_id = "0100f00d00000000"
+    (games_dir / "Mystery Pokopia [0100f00d00000000].nsp").write_bytes(make_nsp(title_id))
+    answers = iter(["pokopia", ""])
+    output: list[str] = []
+
+    def input_fn(prompt: str) -> str:
+        return next(answers)
+
+    skip = {"wrap", "front", "icon", "background", "folder-pictures"}
+    report = run(
+        _options(root, cache, jobs=1, interactive=True, skip=skip),
+        http=FakeHttp({}),
+        reporter=Reporter(quiet=True),
+        input_fn=input_fn,
+        output_fn=output.append,
+    )
+    assert report.matched == 0 and report.unmatched == ["Mystery Pokopia"]
+    assert any('No GameTDB entries match "pokopia"' in line for line in output)
+    assert any("SteamGridDB search is unavailable" in line and "no SteamGridDB API key" in line for line in output)
+    assert any("Skipped" in line for line in output)
+    assert not (data / "covers" / "ids.txt").exists()

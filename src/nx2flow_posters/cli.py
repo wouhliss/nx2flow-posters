@@ -70,6 +70,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help="edit menu.cfg so the console never tries online cover lookups (cover_match=off, backgrounds=off, removes sgdb_key)")
 
     run = parser.add_argument_group("running")
+    run.add_argument("--interactive", action=argparse.BooleanOptionalAction, default=True,
+                     help="when a game has no GameTDB match, ask for a name to search GameTDB/SteamGridDB (default: on in a terminal)")
     run.add_argument("--jobs", type=int, default=4, metavar="N", help="parallel games to process (default: 4)")
     run.add_argument("--quiet", "-q", action="store_true", help="suppress progress output (errors and the summary are still shown)")
     run.add_argument("--verbose", "-v", action="store_true", help="show extra detail (paths, matches, SGDB notes)")
@@ -176,6 +178,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     reporter = Reporter(quiet=args.quiet, verbose=args.verbose)
+    interactive = bool(args.interactive and sys.stdin.isatty() and sys.stdout.isatty())
     options = Options(
         layout=layout,
         cache_dir=cache_dir,
@@ -193,6 +196,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         nsp_facts=args.nsp_facts,
         folder_pictures=args.folder_pictures,
         offline_menu_cfg=args.offline_menu_cfg,
+        interactive=interactive,
         jobs=args.jobs,
         quiet=args.quiet,
         verbose=args.verbose,
@@ -218,11 +222,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     unmatched = [title for title in report.unmatched if title]
+    sgdb_part = f", {report.sgdb_matched} via SteamGridDB" if report.sgdb_matched else ""
     lines = [
         "",
         f"Done: {report.games_found} game entr{'y' if report.games_found == 1 else 'ies'} "
         f"({report.targets} title group{'s' if report.targets != 1 else ''}), "
-        f"{report.matched} matched on GameTDB, {len(unmatched)} unmatched.",
+        f"{report.matched} matched on GameTDB{sgdb_part}, {len(unmatched)} unmatched.",
         f"Artwork: {report.art_downloaded} downloaded, {report.art_kept} already present, {report.art_failed} failed.",
     ]
     if "metadata" not in skip:
@@ -236,6 +241,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if unmatched:
         shown = ", ".join(unmatched[:8]) + (f" and {len(unmatched) - 8} more" if len(unmatched) > 8 else "")
         lines.append(f"Unmatched: {shown}")
+        if not interactive:
+            lines.append("  Run in a terminal (without --no-interactive) to search for unmatched games by name, or use --assign.")
         lines.append("  Fix a match with --assign \"Game Title=GAMETDB_CODE\" or add <title id>=<code> to covers/ids.txt.")
     if args.offline_menu_cfg:
         lines.append("menu.cfg set to offline-only cover lookups.")

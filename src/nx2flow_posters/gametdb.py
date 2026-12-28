@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import html
 import io
 import re
@@ -221,6 +222,13 @@ def _code_rank(code: str) -> int:
     return {"A": 0, "E": 1, "P": 2}.get(last, 3)
 
 
+def _words(text: str) -> list[str]:
+    """Lower-case accent-free words for fuzzy/interactive search."""
+    text = _TRADEMARKS_RE.sub("", html.unescape(text))
+    text = _strip_accents(text).casefold()
+    return [word for word in re.split(r"[^0-9a-z\u00c0-\uffff]+", text) if word]
+
+
 class GameTDB:
     """Parsed GameTDB Switch list with lookup indexes."""
 
@@ -230,6 +238,7 @@ class GameTDB:
         self.by_code: dict[str, TdbGame] = {}
         self.match_index: dict[str, list[str]] = {}
         self.menu_index: dict[str, list[str]] = {}
+        self._search_rows: list[tuple[TdbGame, list[tuple[str, list[str]]]]] | None = None
         for game in games:
             self.by_code.setdefault(game.code, game)
             names: list[str] = []
@@ -266,6 +275,72 @@ class GameTDB:
             if codes:
                 return sorted(codes, key=_code_rank)[0]
         return ""
+
+    def _ensure_search_rows(self) -> list[tuple[TdbGame, list[tuple[str, list[str]]]]]:
+        if self._search_rows is None:
+            rows: list[tuple[TdbGame, list[tuple[str, list[str]]]]] = []
+            for game in self.games:
+                titles: list[str] = []
+                for title in (
+                    game.title,
+                    clean_display_name(game.raw_name),
+                    game.raw_name,
+                    *(loc.get("title", "") for loc in game.locales.values()),
+                ):
+                    title = title.strip()
+                    if title and title not in titles:
+                        titles.append(title)
+                candidates: list[tuple[str, list[str]]] = []
+                for title in titles:
+                    key = match_key(title)
+                    if key:
+                        candidates.append((key, _words(title)))
+                rows.append((game, candidates))
+            self._search_rows = rows
+        return self._search_rows
+
+    def search(self, query: str, *, limit: int = 10) -> list[TdbGame]:
+        """Find games by (partial) name or code for interactive matching.
+
+        Results are ranked: exact code, exact title, prefix, substring, all
+        query words, then a similarity fallback for typos. Empty query: [].
+        """
+        query = query.strip()
+        qkey = match_key(query)
+        qcode = query.upper()
+        qwords = _words(query)
+        if not qkey and not qcode:
+            return []
+        scored: list[tuple[float, int, int, str, TdbGame]] = []
+        for order, (game, candidates) in enumerate(self._ensure_search_rows()):
+            score = 0.0
+            if qcode and game.code.upper() == qcode:
+                score = 3000.0
+            elif qcode and qcode.isalnum() and len(qcode) >= 3 and game.code.upper().startswith(qcode):
+                score = 1200.0
+            else:
+                for ckey, cwords in candidates:
+                    title_score = 0.0
+                    if ckey == qkey:
+                        title_score = 1000.0
+                    elif ckey.startswith(qkey):
+                        title_score = 860.0 - min(len(ckey) - len(qkey), 60)
+                    elif qkey in ckey:
+                        title_score = 760.0 - min(ckey.find(qkey), 60) - min(len(ckey) - len(qkey), 60)
+                    elif qwords and all(any(word.startswith(qw) for word in cwords) for qw in qwords):
+                        title_score = 650.0 + 10.0 * len(qwords) - min(len(cwords), 30)
+                    elif qwords and all(qw in ckey for qw in qwords):
+                        title_score = 600.0 - min(len(ckey) - len(qkey), 60)
+                    elif len(qkey) >= 4 and 2 * min(len(qkey), len(ckey)) / (len(qkey) + len(ckey)) >= 0.78:
+                        ratio = difflib.SequenceMatcher(None, qkey, ckey).ratio()
+                        if ratio >= 0.78:
+                            title_score = 480.0 * ratio
+                    if title_score > score:
+                        score = title_score
+            if score > 0:
+                scored.append((score, len(game.title), order, game.code, game))
+        scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+        return [item[4] for item in scored[:limit]]
 
     def names_file_text(self) -> str:
         """Same format as the menu's NamesFromXml: ``<code>\\t<name key>`` lines."""
