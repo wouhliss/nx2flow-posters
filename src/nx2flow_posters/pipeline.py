@@ -464,7 +464,7 @@ _TDB_KINDS: dict[str, dict[str, list[str]]] = {
 
 def fetch_gametdb_art(ctx: _Context, code: str, kind: str) -> tuple[bytes | None, str]:
     """Try GameTDB's art folders for a code. Returns (image bytes, error text)."""
-    if not code:
+    if not code or ctx.options.offline:
         return None, ""
     quality = ctx.options.quality if ctx.options.quality in _TDB_KINDS[kind] else "high"
     kinds = _TDB_KINDS[kind][quality]

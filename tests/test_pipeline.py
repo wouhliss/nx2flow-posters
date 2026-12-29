@@ -731,3 +731,10 @@ def test_a_game_with_no_id_is_filed_as_the_menu_names_it(tmp_path: Path):
     report = run(_options(root, cache, skip=set(NO_ART)), http=FakeHttp({}), reporter=Reporter(quiet=True))
     target = report.results[0].target
     assert (target.title, target.code, target.art_id) == ("Fresh Game", "FRESH", "Fresh_Game.NSW-GROUP")
+
+
+def test_offline_run_without_art_makes_no_network_calls(tmp_path: Path):
+    root, data, games_dir, cache = _make_fixture(tmp_path)
+    http = FakeHttp({})
+    report = run(_options(root, cache, offline=True), http=http, reporter=Reporter(quiet=True))
+    assert report.matched == 2 and http.calls == [] and report.errors == []
