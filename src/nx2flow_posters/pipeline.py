@@ -131,7 +131,7 @@ class Target:
     games: list[Game]
     primary: Game
     code: str = ""
-    match_method: str = ""  # assigned, ids.txt, gametdb-name, manual-search, manual, sgdb-search, ""
+    match_method: str = ""  # assigned, ids.txt, gametdb-name, gametdb-close, manual-search, manual, sgdb-search, ""
     persist_code: bool = False
     sgdb_game_id: int | None = None
     display_title: str = ""  # Title chosen in search / saved from SteamGridDB
@@ -173,6 +173,8 @@ class RunReport:
     matched: int = 0
     sgdb_matched: int = 0
     unmatched: list[str] = field(default_factory=list)
+    close: list[str] = field(default_factory=list)  # Matched, but under a somewhat different name
+    suggestions: dict[str, list[TdbGame]] = field(default_factory=dict)  # Unmatched title -> what it may be
     art_downloaded: int = 0
     art_kept: int = 0
     art_failed: int = 0
@@ -312,10 +314,17 @@ def _build_targets(
             if candidate and candidate not in titles:
                 titles.append(candidate)
 
+        # What to look for in GameTDB: every name there is, the game's own word first.
+        lookups = titles + [name for g in ordered for name in (g.menu_title, *g.other_titles)]
+        lookups = [name for name in lookups if name and not title_is_placeholder(name, title_id)]
+        # (a folder may be a shelf, "Sports", and not a game: asked about last)
+        folder_titles = [g.folder_title for g in ordered if g.folder_title]
+        titles = list(dict.fromkeys(titles + [name for g in ordered for name in g.other_titles] + folder_titles))
+
         if title_id:
             art_id = title_id
         else:
-            base = window_safe_filename(title)[:80].rstrip(" .") or "game"
+            base = window_safe_filename(primary.menu_title or title)[:80].rstrip(" .") or "game"
             art_id = base
             suffix = 2
             while art_id.lower() in used_art_ids:
@@ -323,42 +332,44 @@ def _build_targets(
                 suffix += 1
         used_art_ids.add(art_id.lower())
 
+        known_sgdb = None
+        if sgdb_matches:
+            known_sgdb = sgdb_matches.get(art_id) or sgdb_matches.get(art_id.lower())
+
         # Code resolution.
         code = ""
         method = ""
         persist = False
         existing = existing_ids.get(title_id.lower(), "") if title_id else ""
         assigned = id_assign.get(title_id.lower(), "") if title_id else ""
-        matched = ""
-        for candidate in titles:
-            matched = db.match_title(candidate)
-            if matched:
+        by_title = ""
+        for keys, assigned_code in title_assign:
+            if any(keys & set(match_keys(candidate)) for candidate in lookups + folder_titles):
+                by_title = assigned_code
                 break
+        found_match = None if assigned or by_title else db.match(lookups) or db.match(folder_titles)
+        matched = found_match.code if found_match else ""
+        exact = bool(found_match and found_match.exact)
 
-        if assigned:
-            code, method, persist = assigned, "assigned", True
+        if assigned or by_title:
+            code, method, persist = assigned or by_title, "assigned", bool(title_id)
         elif existing and not options.rematch_ids:
             code, method = existing.upper(), "ids.txt"
-        elif matched:
+        elif matched and exact:
             code, method, persist = matched, "gametdb-name", bool(title_id)
             # In --rematch-ids mode an existing manual mapping that still
             # matches nothing is kept; a fresh exact match replaces it.
         elif existing:
             code, method = existing.upper(), "ids.txt"
-        else:
-            for keys, assigned_code in title_assign:
-                if any(keys & set(match_keys(candidate)) for candidate in titles):
-                    code, method = assigned_code, "assigned"
-                    break
+        elif matched and not known_sgdb:  # (the user's own pick is surer)
+            # Not kept in ids.txt: it is looked up, and reported, again on every run.
+            code, method = matched, "gametdb-close"
 
         if title_id and persist and code:
             id_updates[title_id.lower()] = code
         if title_id and code:
             key_for_id[title_id.lower()] = key
 
-        known_sgdb = None
-        if sgdb_matches:
-            known_sgdb = sgdb_matches.get(art_id) or sgdb_matches.get(art_id.lower())
         known_sgdb_name = ""
         if known_sgdb and sgdb_names:
             known_sgdb_name = (sgdb_names.get(art_id) or sgdb_names.get(art_id.lower()) or "").strip()
@@ -1030,13 +1041,16 @@ def _write_nsp_facts(ctx: _Context, results: list[TargetResult]) -> int:
                 continue
             facts_path = cache_dir / f"{game.title_id}.nspfacts"
             current = read_settings(facts_path) if facts_path.is_file() else {}
+            # (without a word of the console's own, the file is from an earlier run of this tool:
+            # a match corrected since then replaces its title)
+            ours = "bits" not in current and "error" not in current
             if current.get("size") == str(game.size) and game.size > 0:
                 # Keep what the console extracted (bits/aspace/real version);
                 # just fill fields that are empty.
                 wanted: dict[str, str] = {}
-                if tdb.title and not current.get("title"):
+                if tdb.title and (ours or not current.get("title")):
                     wanted["title"] = tdb.title
-                if tdb.publisher and not current.get("publisher"):
+                if tdb.publisher and (ours or not current.get("publisher")):
                     wanted["publisher"] = tdb.publisher
                 if wanted:
                     try:
@@ -1314,6 +1328,11 @@ def _interactive_sgdb(ctx: _Context, target: Target, ask: Any, say: Any, *, defa
         pending_name = choice
 
 
+def _suggestions(db: GameTDB, target: Target, *, limit: int = 10) -> list[TdbGame]:
+    """GameTDB entries an unmatched game may be."""
+    return db.suggest((title for title in target.titles if not title_is_placeholder(title, target.title_id)), limit=limit)
+
+
 def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn: Any) -> None:
     """Ask for a game name, search GameTDB (then SteamGridDB), and apply the user's pick."""
 
@@ -1338,8 +1357,11 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
     for line in _source_lines(target):
         say(f"  {line}")
     pending: str | None = None
+    suggested = _suggestions(ctx.db, target)
     while True:
-        if pending is not None:
+        if suggested:
+            query = shown
+        elif pending is not None:
             query = pending
             pending = None
         else:
@@ -1350,7 +1372,7 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
         if not query:
             say("  Skipped.")
             return
-        lowered = query.lower()
+        lowered = "" if suggested else query.lower()
         if lowered in ("s", "sgdb", "steamgriddb", "!"):
             if _interactive_sgdb(ctx, target, ask, say, default_name=target.title):
                 return
@@ -1373,7 +1395,8 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
                 say(f"  Note: [{code}] is not in the cached GameTDB list; artwork will still be requested under that code.")
             return
 
-        results = ctx.db.search(query, limit=10)
+        results = suggested or ctx.db.search(query, limit=10)
+        suggested = []
         if not results:
             say(f'  No GameTDB entries match "{query}".')
             if ctx.sgdb.check() is not None:
@@ -1499,6 +1522,10 @@ def run(
     report.targets = len(targets)
     matched = sum(1 for t in targets if t.code)
     report.matched = matched
+    for target in targets:
+        found = db.get(target.code) if target.match_method == "gametdb-close" else None
+        if found is not None:
+            report.close.append(f'"{target.title}" = [{found.code}] {found.title}')
     reporter.info(f"Found {len(games)} game entr{'y' if len(games) == 1 else 'ies'} in {len(targets)} title group{'s' if len(targets) != 1 else ''}; {matched} matched on GameTDB.")
 
     sgdb_client: SteamGridDB | None = None
@@ -1510,6 +1537,9 @@ def run(
         reporter.detail("No SteamGridDB key: only GameTDB artwork is downloaded (no backgrounds or SGDB fallbacks).")
 
     ctx = _Context(options, layout, db, http, reporter, SgdbRuntime(sgdb_client, reporter), sgdb_matches)
+
+    for line in report.close:
+        reporter.info(f"  Matched under another name: {line}")
 
     # ---- Interactive search for games that have no GameTDB code. ----
     pending_search = [t for t in targets if not t.code and t.sgdb_game_id is None]
@@ -1593,6 +1623,12 @@ def run(
     report.matched = sum(1 for r in results if r.target.code)
     report.sgdb_matched = sum(1 for r in results if not r.target.code and r.sgdb_game_id)
     report.unmatched = [_display_title(r.target) for r in results if not r.target.code and not r.sgdb_game_id]
+
+    for result in results:
+        if not result.target.code and not result.sgdb_game_id:
+            suggested = _suggestions(db, result.target, limit=3)
+            if suggested:
+                report.suggestions[_display_title(result.target)] = suggested
 
     # ---- Write covers/ids.txt (manual keys preserved; new matches added). ----
     if id_updates:

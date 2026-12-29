@@ -118,9 +118,10 @@ The tool prints progress per game and a summary at the end. When a game has no a
 The scanner follows nx2-flow's own discovery rules (`menu/source/library.cpp`, `nup.cpp`):
 
 - **NUP** containers, whole or split into parts: `.nup.001`, `.nup.part1`, `.nup.aa`, `.nu0`, `Game.001.nup`, `Game.part1.nup`, or a folder of bare `00`, `01`, … files. It reads the NUP superblock, table of contents and package fact blocks (title, publisher, version, icon, NACP/NPDM) without reading the game's data.
-- **NSP** files, whole or split (`.nsp.001`, `.nsp.part1`). The title ID comes from the ticket name in the PFS0 header, or from `[0100…]` in the filename.
+- **NSP** files, whole or split (`.nsp.001`, `.nsp.part1`). The title ID comes from the ticket name in the PFS0 header, or from `[0100…]` in the filename. The title is the one the console read with its keys (`cache/<id>.nspfacts`), when it has; otherwise the filename without its release tags (`Super.Mario.Odyssey.NSW-GROUP` is "Super Mario Odyssey").
 - **Game card dumps (`.xci`)**, whole or split. A title ID is read from `[0100…]` in the filename or from the menu's cached `cache/<hash>.xcigames` file. Multi-game dumps cached by the menu are split into their games.
 - **Unpacked game folders** (`exefs/main` or `exefs.nsp` plus `romfs.bin`, `romfs/`, `rom32.map` or `romfs.map`). Metadata is read from `info.txt`, `direct.txt`, `exefs/main.npdm` and `control.nacp` / `control/control.nacp` (including Horizon OS 21+ compressed NACP). If none of those gives a real title, the tool also checks `cache/<title id>.nspfacts` and `cache/library.txt`, and ignores placeholder values such as `title=0100…` or bare numbers. When a folder named only by its title ID/number gets searched interactively, its chosen title is shown everywhere and written into its `info.txt` automatically so nx2-flow shows the real title too. Folder icons (`icon.jpg`, `icon.png`, `icon_*.dat`) are picked up.
+- A game alone in its folder is also looked up by the folder's name, and any game by the name you gave it in the menu (`names.txt`) and by its title in every language of its control data.
 - Nested folders up to three levels below the games folder (as nx2-flow does). Hidden folders and asset folders (`covers`, `cache`, `styles`, `backgrounds`, `folders`, `metadata`, …) are skipped.
 - NSP updates (ID ending `800`) and DLC that belong to a base game in the same folder are folded into it so they don't produce stray entries.
 
@@ -132,9 +133,17 @@ GameTDB's public Switch list (`switchtdb.zip`) needs **no key**. It is downloade
 
 Each game title is matched against every GameTDB name (all locale titles and the database name), using a normalized key that ignores case, punctuation, accents and trademarks (`™`, `®`), treats `&` and `and` alike, and supports non-Latin titles such as Japanese. When several GameTDB codes share a name, region-free/US entries are preferred.
 
+Matching goes from strict to less strict, and every name of a game is tried strictly first:
+
+1. **The same name**, as above, also without release tags in a filename.
+2. **The same name spelled another way**: `Octopath Traveler 2` / `II`, `Legend of Zelda, The - …`, `… - Nintendo Switch 2 Edition`.
+3. **A close name**: another edition (`Mario Kart 8` / `Mario Kart 8 Deluxe`), a series' name cut short (`Zelda Breath of the Wild`), or one misspelled word. It is accepted only when exactly one game fits and the numbers agree, so `Splatoon 2` never becomes `Splatoon 3`. These are listed as "Matched under another name" for you to check, and aren't written to `ids.txt`; correct a wrong one with `--assign "Title=CODE" --force`.
+
+For a game that still has no match, the most similar GameTDB entries are listed with their codes: in the prompt below, or in the summary of a non-interactive run.
+
 ### Interactive search for unmatched games
 
-When a game has no automatic GameTDB match and stdin/stdout are a terminal, the tool stops and asks for a **game name to search**:
+When a game has no automatic GameTDB match and stdin/stdout are a terminal, the tool lists the most similar GameTDB entries to pick from. When there are none, or you type another name, it asks for a **game name to search**:
 
 ```text
 No GameTDB match for "Pokemon Pokopia" (0100f00d00000000).
@@ -162,7 +171,7 @@ If a title doesn't match and you prefer the command line:
 echo "0100123456780000=ABCDE" >> /media/SD/nx2-flow/covers/ids.txt
 ```
 
-Existing lines in `covers/ids.txt` are never overwritten unless you pass `--rematch-ids` (fresh exact name matches then replace stale mappings; `--assign` still wins). A wrong region or edition can be corrected the same way.
+Existing lines in `covers/ids.txt` are never overwritten unless you pass `--rematch-ids` (fresh name matches then replace stale mappings) or name the game with `--assign`, by title or title ID, which always wins. A wrong region or edition can be corrected the same way.
 
 Metadata written from GameTDB includes: code, title, GameTDB name, type, region, languages, publisher, developer, release date (plus regional dates where present), genres, input/Wi-Fi player counts, play modes, age ratings and descriptors, synopsis, and every localized title/synopsis that has content.
 
@@ -220,7 +229,7 @@ Image shapes follow nx2-flow's companion app: wraps are 1294×1000 (front 615 + 
 }
 ```
 
-Each per-game file contains the local scan facts (`sources`, `local_title`, `version`, `publisher`), the full `gametdb` object (including `synopsis` and `locales`), `sgdb_game_id` when a SteamGridDB game was chosen, per-art status (`downloaded` / `existing` / `missing` / `failed` / `skipped` with relative file paths) and any errors for that game. Records are written even for unmatched games, with `gametdb: null`. `gametdb_match` is `gametdb-name`, `ids.txt`, `assigned`, `manual-search` (interactive GameTDB pick) or `manual` (typed code).
+Each per-game file contains the local scan facts (`sources`, `local_title`, `version`, `publisher`), the full `gametdb` object (including `synopsis` and `locales`), `sgdb_game_id` when a SteamGridDB game was chosen, per-art status (`downloaded` / `existing` / `missing` / `failed` / `skipped` with relative file paths) and any errors for that game. Records are written even for unmatched games, with `gametdb: null`. `gametdb_match` is `gametdb-name`, `gametdb-close` (a close name, see above), `ids.txt`, `assigned`, `manual-search` (interactive GameTDB pick) or `manual` (typed code).
 
 ## How existing files are treated
 
@@ -280,7 +289,7 @@ For unpacked game folders only, this fills missing `title` and `publisher` (and 
 
 - Only the **Switch** GameTDB list (`switchtdb.zip`) is used. 3DS, Wii, GameCube, DS and other plugin sites are not downloaded.
 - XCI files contain no plaintext title ID; provide `[0100…]` in the filename or let nx2-flow's `cache/<hash>.xcigames` cache identify them. Without either, only a name-based SteamGridDB background could be filed (under the file's name).
-- Automatic name matching is exact after normalization. Scene release tags or heavily edited titles may not match; use the interactive search, `--assign` or `ids.txt`.
+- Heavily shortened or edited titles (`BOTW`, `Skyrim` for `The Elder Scrolls V: Skyrim`) are suggested at most, not matched automatically; use the interactive search, `--assign` or `ids.txt`.
 - A game absent from GameTDB (for example Pokémon Pokopia in the current list) cannot get GameTDB metadata or a GameTDB code; choose a SteamGridDB search result instead, or add a `code:XXXXX` if one becomes available.
 - A generic square crop of the front cover is used as an icon only when no real icon is available (no folder/NUP icon, no SteamGridDB square/icon). It is valid for the menu, not always as pretty as the real icon.
 - `--update-info-txt` and the metadata JSON do not make nx2-flow display synopses/genres: those are stored for other tools; nx2-flow's own views show title, publisher, version, art and backgrounds.
@@ -310,6 +319,7 @@ src/nx2flow_posters/
   cli.py        argument parsing and summary
   nx2flow.py    card layout detection, key=value settings, safe names, atomic writes
   scanner.py    NUP/NSP/XCI/folder scanning and header/NACP/NPDM parsing
+  names.py      cleaning file/release names, comparing titles
   gametdb.py    GameTDB download/cache, XML parsing, matching, names file, regions
   sgdb.py       SteamGridDB client
   images.py     Pillow conversions (wrap composition, icons, fronts, backgrounds, folder PNGs)

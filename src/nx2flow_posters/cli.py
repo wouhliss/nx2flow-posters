@@ -241,9 +241,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if unmatched:
         shown = ", ".join(unmatched[:8]) + (f" and {len(unmatched) - 8} more" if len(unmatched) > 8 else "")
         lines.append(f"Unmatched: {shown}")
+        for title, games in report.suggestions.items():
+            lines.append(f'  "{title}" may be: ' + ", ".join(f"{game.title} [{game.code}]" for game in games))
         if not interactive:
             lines.append("  Run in a terminal (without --no-interactive) to search for unmatched games by name, or use --assign.")
         lines.append("  Fix a match with --assign \"Game Title=GAMETDB_CODE\" or add <title id>=<code> to covers/ids.txt.")
+    if report.close:
+        lines.append(f"Matched under a different name, please check: {len(report.close)}")
+        lines.extend(f"  {line}" for line in report.close)
+        lines.append("  Correct a wrong one with --assign \"Game Title=GAMETDB_CODE\" --force.")
     if args.offline_menu_cfg:
         lines.append("menu.cfg set to offline-only cover lookups.")
     lines.append(f"Card data: {layout.data_dir}")

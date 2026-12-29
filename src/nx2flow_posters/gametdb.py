@@ -5,20 +5,22 @@ from __future__ import annotations
 import difflib
 import html
 import io
+import math
 import re
 import time
-import unicodedata
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .http import HttpClient, NetworkError
+from .names import clean_title, loose_words, match_key, numbers, without_edition, words
 from .nx2flow import atomic_write_bytes, atomic_write_text, read_settings
 
 GAMETDB_URL = "https://www.gametdb.com/switchtdb.zip?LANG=EN"
 CACHE_MAX_AGE_DAYS = 7
-_LANG_SUFFIX_RE = re.compile(r"\s*\([A-Z]{2}(?:,[A-Z]{2})*\)\s*$")
+_LANG_SUFFIX_RE = re.compile(r"\s*\([A-Z]{2}(?:,\s*[A-Z]{2})*\)\s*$")
 _TRADEMARKS_RE = re.compile(r"[™®©℠]")
 
 
@@ -30,18 +32,6 @@ def menu_name_key(name: str) -> str:
     """Name matching exactly as nx2-flow's covers.cpp NameKey does it."""
     text = html.unescape(name)
     return "".join(ch.lower() for ch in text if ch.isascii() and ch.isalnum())
-
-
-def _strip_accents(text: str) -> str:
-    normalized = unicodedata.normalize("NFKD", text)
-    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
-
-
-def match_key(name: str) -> str:
-    """Unicode-aware matching key: accents folded, punctuation and spaces dropped."""
-    text = _TRADEMARKS_RE.sub("", html.unescape(name)).strip()
-    text = _strip_accents(text).casefold()
-    return "".join(ch for ch in text if ch.isalnum())
 
 
 def match_keys(name: str) -> list[str]:
@@ -148,16 +138,32 @@ class TdbGame:
         }
 
 
-def _parse_xml(xml_bytes: bytes) -> list[TdbGame]:
-    import xml.etree.ElementTree as ET
+_CONTROL_BYTES_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_BARE_AMPERSAND_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
+_GAME_NODE_RE = re.compile(r"<game\b(?![^>]*/>).*?</game>", re.S)
 
+
+def _game_nodes(xml_bytes: bytes) -> list[ET.Element]:
+    """The list's <game> elements. One malformed entry loses that entry, not the list."""
     try:
-        root = ET.fromstring(xml_bytes)
+        return list(ET.fromstring(xml_bytes).iter("game"))
     except ET.ParseError as exc:
-        raise GameTDBError(f"GameTDB sent XML that could not be read: {exc}") from exc
+        error = exc
+    text = _CONTROL_BYTES_RE.sub(b"", xml_bytes).decode("utf-8", errors="replace")
+    nodes: list[ET.Element] = []
+    for match in _GAME_NODE_RE.finditer(text):
+        try:
+            nodes.append(ET.fromstring(_BARE_AMPERSAND_RE.sub("&amp;", match.group(0))))
+        except ET.ParseError:
+            continue
+    if not nodes:
+        raise GameTDBError(f"GameTDB sent XML that could not be read: {error}") from error
+    return nodes
 
+
+def _parse_xml(xml_bytes: bytes) -> list[TdbGame]:
     games: list[TdbGame] = []
-    for node in root.iter("game"):
+    for node in _game_nodes(xml_bytes):
         code = (node.findtext("id") or "").strip()
         if not code or not code.isalnum() or len(code) > 16:
             continue
@@ -222,11 +228,24 @@ def _code_rank(code: str) -> int:
     return {"A": 0, "E": 1, "P": 2}.get(last, 3)
 
 
-def _words(text: str) -> list[str]:
-    """Lower-case accent-free words for fuzzy/interactive search."""
-    text = _TRADEMARKS_RE.sub("", html.unescape(text))
-    text = _strip_accents(text).casefold()
-    return [word for word in re.split(r"[^0-9a-z\u00c0-\uffff]+", text) if word]
+def _is_typo(a: str, b: str) -> bool:
+    return min(len(a), len(b)) >= 4 and difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
+
+
+@dataclass(frozen=True)
+class TdbMatch:
+    """A code found for a title, and how sure that is."""
+
+    code: str
+    exact: bool  # False: the names differ (edition, series name, a typo); worth a look.
+    query: str = ""
+
+
+@dataclass(frozen=True)
+class _SearchTitle:
+    key: str
+    words: list[str]
+    loose: tuple[str, ...]
 
 
 class GameTDB:
@@ -238,24 +257,36 @@ class GameTDB:
         self.by_code: dict[str, TdbGame] = {}
         self.match_index: dict[str, list[str]] = {}
         self.menu_index: dict[str, list[str]] = {}
-        self._search_rows: list[tuple[TdbGame, list[tuple[str, list[str]]]]] | None = None
+        self._short_index: dict[str, list[str]] = {}  # Titles without their "The".
+        self._loose_index: dict[str, list[str]] = {}
+        self._edition_index: dict[str, list[str]] = {}
+        self._search_rows: list[tuple[TdbGame, list[_SearchTitle]]] | None = None
+        self._word_games: dict[str, int] = {}
+
+        def add(index: dict[str, list[str]], key: str, code: str) -> None:
+            if key:
+                bucket = index.setdefault(key, [])
+                if code not in bucket:
+                    bucket.append(code)
+
         for game in games:
-            self.by_code.setdefault(game.code, game)
-            names: list[str] = []
-            if game.raw_name:
-                names.append(game.raw_name)
-                names.append(clean_display_name(game.raw_name))
-            names.extend(loc.get("title", "") for loc in game.locales.values())
-            for name in names:
-                for key in match_keys(name):
-                    bucket = self.match_index.setdefault(key, [])
-                    if game.code not in bucket:
-                        bucket.append(game.code)
-                mkey = menu_name_key(name)
-                if mkey:
-                    bucket = self.menu_index.setdefault(mkey, [])
-                    if game.code not in bucket:
-                        bucket.append(game.code)
+            self.by_code.setdefault(game.code.upper(), game)
+            for name in self._names_of(game):
+                keys = match_keys(name)
+                short = keys[0][3:] if keys and keys[0].startswith("the") else ""
+                for key in keys:
+                    add(self._short_index if key == short else self.match_index, key, game.code)
+                add(self.menu_index, menu_name_key(name), game.code)
+                loose = loose_words(name)
+                add(self._loose_index, "".join(loose), game.code)
+                add(self._edition_index, "".join(without_edition(loose)), game.code)
+
+    @staticmethod
+    def _names_of(game: TdbGame) -> list[str]:
+        """Every name of a game, its own first, each once."""
+        names = [game.title, clean_display_name(game.raw_name), game.raw_name]
+        names.extend(loc.get("title", "") for loc in game.locales.values())
+        return list(dict.fromkeys(name.strip() for name in names if name.strip()))
 
     def __len__(self) -> int:
         return len(self.games)
@@ -264,38 +295,146 @@ class GameTDB:
         return self.by_code.get(code.upper())
 
     def match_title(self, title: str) -> str:
-        """Best GameTDB code for a game title, or '' when nothing matches exactly."""
-        for key in match_keys(title):
-            codes = self.match_index.get(key)
-            if codes:
-                return sorted(codes, key=_code_rank)[0]
-        key = menu_name_key(title)
-        if key:
-            codes = self.menu_index.get(key)
-            if codes:
-                return sorted(codes, key=_code_rank)[0]
+        """Best GameTDB code for a game title, or '' when nothing matches surely."""
+        found = self.match([title])
+        return found.code if found else ""
+
+    def match(self, titles: Iterable[str]) -> TdbMatch | None:
+        """The game that goes by one of ``titles`` (the likeliest first), or None.
+
+        Every title is tried strictly before any is tried less strictly. The
+        steps from ``_match_edition`` on accept only one possible game, and
+        never one with another number: "Splatoon 2" is not "Splatoon 3".
+        """
+        queries = [title for title in dict.fromkeys(t.strip() for t in titles) if match_key(title)]
+        cleaned = list(dict.fromkeys(queries + [clean_title(title) for title in queries]))
+        for step, exact in (
+            (self._match_name, True),
+            (self._match_loose, True),
+            (self._match_edition, False),
+            (self._match_series, False),
+            (self._match_typo, False),
+        ):
+            for query in cleaned:
+                code = step(query)
+                if code:
+                    return TdbMatch(code=code, exact=exact, query=query)
+        return None
+
+    def _best(self, codes: Iterable[str]) -> str:
+        return min(codes, key=_code_rank, default="")
+
+    def _only_game(self, codes: Iterable[str]) -> str:
+        """The best of ``codes`` when all of them are one game (its regions), else ''."""
+        by_title: dict[str, list[str]] = {}
+        for code in codes:
+            title = "".join(loose_words(self.by_code[code.upper()].title))
+            by_title.setdefault(title, []).append(code)
+        return self._best(next(iter(by_title.values()))) if len(by_title) == 1 else ""
+
+    def _match_name(self, query: str) -> str:
+        keys = match_keys(query)
+        for index in (self.match_index, self._short_index):
+            for key in keys:
+                if key in index:
+                    return self._best(index[key])
+        # (the menu's key drops letters it doesn't know: of a mostly non-Latin title too little is left)
+        key = menu_name_key(query)
+        if len(key) * 2 > len(match_key(query)):
+            return self._best(self.menu_index.get(key, ()))
         return ""
 
-    def _ensure_search_rows(self) -> list[tuple[TdbGame, list[tuple[str, list[str]]]]]:
-        if self._search_rows is None:
-            rows: list[tuple[TdbGame, list[tuple[str, list[str]]]]] = []
-            for game in self.games:
-                titles: list[str] = []
-                for title in (
-                    game.title,
-                    clean_display_name(game.raw_name),
-                    game.raw_name,
-                    *(loc.get("title", "") for loc in game.locales.values()),
+    def _match_loose(self, query: str) -> str:
+        return self._only_game(self._loose_index.get("".join(loose_words(query)), ()))
+
+    def _match_edition(self, query: str) -> str:
+        """"Mario Kart 8" for "Mario Kart 8 Deluxe", and the other way round."""
+        key = "".join(without_edition(loose_words(query)))
+        # (the plain game before its other editions)
+        return self._only_game(self._loose_index.get(key, ())) or self._only_game(self._edition_index.get(key, ()))
+
+    def _match_series(self, query: str) -> str:
+        """"Zelda Breath of the Wild": the end of one title, its series' name cut short.
+
+        Only the end: "Hollow Knight" begins "Hollow Knight: Silksong", another game.
+        """
+        wanted = loose_words(query)
+        length = sum(map(len, wanted))
+        if len(wanted) < 2:
+            return ""
+        found = []
+        for game, titles in self._ensure_search_rows():
+            for title in titles:
+                if (
+                    len(title.loose) > len(wanted)
+                    and title.loose[-len(wanted):] == wanted
+                    and (len(wanted) >= 3 or length >= 0.6 * sum(map(len, title.loose)))
+                    and numbers(title.loose) == numbers(wanted)
                 ):
-                    title = title.strip()
-                    if title and title not in titles:
-                        titles.append(title)
-                candidates: list[tuple[str, list[str]]] = []
-                for title in titles:
-                    key = match_key(title)
-                    if key:
-                        candidates.append((key, _words(title)))
-                rows.append((game, candidates))
+                    found.append(game.code)
+                    break
+        return self._only_game(found)
+
+    def _match_typo(self, query: str) -> str:
+        """One word spelled a little differently, the rest the same."""
+        wanted = loose_words(query)
+        if sum(map(len, wanted)) < 8:
+            return ""
+        found = []
+        for game, titles in self._ensure_search_rows():
+            for title in titles:
+                if len(title.loose) != len(wanted) or numbers(title.loose) != numbers(wanted):
+                    continue
+                other = [(a, b) for a, b in zip(title.loose, wanted) if a != b]
+                if len(other) == 1 and _is_typo(*other[0]):
+                    found.append(game.code)
+                    break
+        return self._only_game(found)
+
+    def suggest(self, titles: Iterable[str], *, limit: int = 5) -> list[TdbGame]:
+        """Games that may be meant when ``match`` was not sure, the likeliest first."""
+        found: dict[str, TdbGame] = {}
+        for title in dict.fromkeys(clean_title(t) for t in titles if match_key(t)):
+            for game in self.search(title, limit=limit) or self._sharing_words(title, limit):
+                found.setdefault(game.code, game)
+        return list(found.values())[:limit]
+
+    def _sharing_words(self, title: str, limit: int) -> list[TdbGame]:
+        """Games that share most of a title's words, by how rare those are."""
+        rows = self._ensure_search_rows()
+        wanted = set(loose_words(title))
+        weights = {word: math.log((len(rows) + 1) / (self._word_games.get(word, 0) + 0.5)) for word in wanted}
+        total = sum(weights.values())
+        if total <= 0:
+            return []
+        scored = []
+        for order, (game, names) in enumerate(rows):
+            best = 0.0
+            for name in names:
+                shared = wanted.intersection(name.loose)
+                if shared:
+                    score = sum(weights[word] for word in shared) / total
+                    if len(name.loose) >= 2 and wanted.issuperset(name.loose):
+                        score = max(score, 0.6)  # (the whole of its name is in the title asked for)
+                    if score >= 0.5:
+                        best = max(best, score - 0.01 * len(set(name.loose) - wanted))
+            if best > 0:
+                scored.append((-best, order, game))
+        scored.sort(key=lambda item: item[:2])
+        return [item[2] for item in scored[:limit]]
+
+    def _ensure_search_rows(self) -> list[tuple[TdbGame, list[_SearchTitle]]]:
+        if self._search_rows is None:
+            rows: list[tuple[TdbGame, list[_SearchTitle]]] = []
+            for game in self.games:
+                titles = [
+                    _SearchTitle(match_key(name), words(name), loose_words(name))
+                    for name in self._names_of(game)
+                    if match_key(name)
+                ]
+                rows.append((game, titles))
+                for word in {word for title in titles for word in title.loose}:
+                    self._word_games[word] = self._word_games.get(word, 0) + 1
             self._search_rows = rows
         return self._search_rows
 
@@ -308,7 +447,7 @@ class GameTDB:
         query = query.strip()
         qkey = match_key(query)
         qcode = query.upper()
-        qwords = _words(query)
+        qwords = words(query)
         if not qkey and not qcode:
             return []
         scored: list[tuple[float, int, int, str, TdbGame]] = []
@@ -319,7 +458,8 @@ class GameTDB:
             elif qcode and qcode.isalnum() and len(qcode) >= 3 and game.code.upper().startswith(qcode):
                 score = 1200.0
             else:
-                for ckey, cwords in candidates:
+                for title in candidates:
+                    ckey, cwords = title.key, title.words
                     title_score = 0.0
                     if ckey == qkey:
                         title_score = 1000.0

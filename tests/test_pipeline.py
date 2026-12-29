@@ -661,3 +661,73 @@ def test_numeric_folder_game_interactive_tdb_pick_writes_real_title(tmp_path: Pa
     assert report2.matched == 1 and report2.unmatched == []
     assert report2.results[0].target.match_method in ("gametdb-name", "ids.txt")
     assert (folder / "info.txt").read_text(encoding="utf-8") == info
+
+
+NO_ART = {"wrap", "front", "icon", "background", "folder-pictures"}
+
+
+def test_close_matches_are_used_reported_and_not_made_permanent(tmp_path: Path):
+    root, data, games_dir = _card(tmp_path)
+    cache = tmp_path / "cache"
+    write_tdb_cache(cache, TDB_ENTRIES)
+    title_id = "0100f00d00000000"
+    (games_dir / f"Mystery Game Deluxe Edition [{title_id}].nsp").write_bytes(make_nsp(title_id))
+    reporter = Reporter(quiet=True)
+    report = run(_options(root, cache, skip=set(NO_ART)), http=FakeHttp({}), reporter=reporter)
+    assert report.results[0].target.code == "MYSTC" and report.results[0].target.match_method == "gametdb-close"
+    assert report.close == ['"Mystery Game Deluxe Edition" = [MYSTC] Mystery Game']
+    assert any("Matched under another name" in line for line in reporter.messages)
+    assert not (data / "covers" / "ids.txt").exists()
+
+    # A title given with --assign wins, is kept, and replaces the title written from the wrong match.
+    facts = data / "cache" / f"{title_id}.nspfacts"
+    assert "title=Mystery Game" in facts.read_text(encoding="utf-8")
+    report = run(_options(root, cache, skip=set(NO_ART), assign={"Mystery Game Deluxe Edition": "OTHER"}),
+                 http=FakeHttp({}), reporter=Reporter(quiet=True))
+    assert report.results[0].target.match_method == "assigned" and report.close == []
+    assert f"{title_id}=OTHER" in (data / "covers" / "ids.txt").read_text(encoding="utf-8")
+    assert "title=Other Game" in facts.read_text(encoding="utf-8")
+
+
+def test_a_saved_steamgriddb_pick_beats_a_close_match(tmp_path: Path):
+    root, data, games_dir = _card(tmp_path)
+    cache = tmp_path / "cache"
+    write_tdb_cache(cache, TDB_ENTRIES)
+    title_id = "0100f00d00000000"
+    (games_dir / f"Mystery Game Deluxe Edition [{title_id}].nsp").write_bytes(make_nsp(title_id))
+    (data / "metadata").mkdir()
+    (data / "metadata" / "sgdb-matches.json").write_text(json.dumps({title_id: {"id": 777, "name": "Mine"}}), encoding="utf-8")
+    report = run(_options(root, cache, skip=set(NO_ART)), http=FakeHttp({}), reporter=Reporter(quiet=True))
+    assert report.results[0].target.code == "" and report.sgdb_matched == 1
+
+
+def test_unmatched_games_come_with_suggestions(tmp_path: Path):
+    root, data, games_dir = _card(tmp_path)
+    cache = tmp_path / "cache"
+    write_tdb_cache(cache, TDB_ENTRIES)
+    title_id = "0100f00d00000000"
+    (games_dir / f"Fresh Game Returns [{title_id}].nsp").write_bytes(make_nsp(title_id))
+    report = run(_options(root, cache, skip=set(NO_ART)), http=FakeHttp({}), reporter=Reporter(quiet=True))
+    assert report.unmatched == ["Fresh Game Returns"]
+    assert [game.code for game in report.suggestions["Fresh Game Returns"]] == ["FRESH"]
+
+    # In a terminal they are listed at once: a number is all that has to be typed.
+    prompts: list[str] = []
+
+    def input_fn(prompt: str) -> str:
+        prompts.append(prompt)
+        return "1"
+
+    report = run(_options(root, cache, skip=set(NO_ART), interactive=True), http=FakeHttp({}), reporter=Reporter(quiet=True),
+                 input_fn=input_fn, output_fn=lambda line: None)
+    assert report.results[0].target.code == "FRESH" and len(prompts) == 1
+
+
+def test_a_game_with_no_id_is_filed_as_the_menu_names_it(tmp_path: Path):
+    root, data, games_dir = _card(tmp_path)
+    cache = tmp_path / "cache"
+    write_tdb_cache(cache, TDB_ENTRIES)
+    (games_dir / "Fresh_Game.NSW-GROUP.xci").write_bytes(b"no header")
+    report = run(_options(root, cache, skip=set(NO_ART)), http=FakeHttp({}), reporter=Reporter(quiet=True))
+    target = report.results[0].target
+    assert (target.title, target.code, target.art_id) == ("Fresh Game", "FRESH", "Fresh_Game.NSW-GROUP")
