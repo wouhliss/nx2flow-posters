@@ -11,6 +11,9 @@ TITLES = [
     "Mario Kart 8 Deluxe", "Hades", "Hades II", "Hollow Knight: Silksong", "Final Fantasy VII", "Xenoblade Chronicles 2",
     "The Way", "Way", "1-2-Switch", "Among Us", "Dark Souls: Remastered", "Pokémon Violet", "Splatoon 3",
     "Octopath Traveler II", "Stardew Valley", "Mega Man X Legacy Collection", "Skyrim", "Skyrim Anniversary Edition",
+    "NBA 2K24 Kobe Bryant Edition", "Rocket League Ultimate Edition", "Rocket League Collector's Edition",
+    "Monster Hunter Rise", "Super Mario Party Jamboree", "Mario + Rabbids Kingdom Battle", "The Last Cube",
+    "Desktop Baseball", "Poly Bridge 3", "Fit Boxing 北斗の拳 お前はもう痩せている", "The Mahjong (EN,JA)",
 ]
 DB = GameTDB(_parse_xml(make_tdb_xml([
     # "The Way" has the code that ranks first, which must not win it "Way".
@@ -47,11 +50,15 @@ def test_clean_title(name: str, wanted: str):
     ("Octopath Traveler 2", "Octopath Traveler II", True),
     ("Way", "Way", True),
     ("Skyrim", "Skyrim", True),
+    ("Mahjong", "The Mahjong (EN,JA)", True),
     ("Mario Kart 8", "Mario Kart 8 Deluxe", False),
     ("DARK SOULS™", "Dark Souls: Remastered", False),
     ("Skyrim Special Edition", "Skyrim", False),
     ("Zelda Breath of the Wild", TITLES[0], False),
     ("Stardew Valey", "Stardew Valley", False),
+    ("Rocket League", "Rocket League Ultimate Edition", False),
+    ("Monster Hunter Rise + Sunbreak", "Monster Hunter Rise", False),
+    ("Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV", "Super Mario Party Jamboree", True),
 ])
 def test_names_that_match(query: str, wanted: str, exact: bool):
     found = DB.match([query])
@@ -61,7 +68,8 @@ def test_names_that_match(query: str, wanted: str, exact: bool):
 
 @pytest.mark.parametrize("query", [
     "Splatoon 2", "Hollow Knight", "Xenoblade Chronicles", "Mega Man 10", "Mega Man 10 Legacy Collection",
-    "Pokémon Scarlet", "Final Fantasy VIII", "The Legend of Zelda", "Odyssey", "", "™", "0100000000010000",
+    "Pokémon Scarlet", "Final Fantasy VIII", "The Legend of Zelda", "Odyssey",
+    "The Lost Cube", "Mario + Rabbids Sparks of Hope", "Desktop Basketball", "Bridge! 3", "Fit Boxing", "", "™", "0100000000010000",
 ])
 def test_another_game_of_a_series_is_not_a_match(query: str):
     assert DB.match([query]) is None

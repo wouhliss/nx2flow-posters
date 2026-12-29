@@ -34,7 +34,7 @@ _TRAILING_TAG_RE = re.compile(
 )
 _ARTICLE_LAST_RE = re.compile(r"^(?P<name>[^,]+), (?P<article>The|An|A|Les|Le|La|Los|Las|El|Die|Der|Das)\b(?P<rest>.*)$")
 _PLATFORM_RE = re.compile(
-    r"[\s\-–—:]+(?:for\s+)?(?:the\s+)?Nintendo\s+Switch(?:\s*(?:2|™|®))*(?:\s+Edition)?\s*$", re.IGNORECASE
+    r"[\s\-–—:]+(?:for\s+)?(?:the\s+)?Nintendo\s+Switch(?:\s*2)?(?:\s+Edition(?:\s*\+.*)?)?\s*$", re.IGNORECASE
 )
 
 # I, V and X are left alone: "Mega Man X" is not "Mega Man 10".
@@ -118,6 +118,15 @@ def without_edition(title_words: tuple[str, ...]) -> tuple[str, ...]:
             break
     dropped = title_words[end:]
     return title_words[:end] if _EDITION_ANCHORS & set(dropped) else title_words
+
+
+def without_extras(name: str) -> str:
+    """"Monster Hunter Rise" of "Monster Hunter Rise + Sunbreak"; '' when there are none.
+
+    "Mario + Rabbids Kingdom Battle" is a name: too little is before its plus.
+    """
+    base = name.split(" + ", 1)[0]
+    return base if base != name and len(loose_words(base)) >= 3 else ""
 
 
 def numbers(title_words: tuple[str, ...]) -> list[str]:

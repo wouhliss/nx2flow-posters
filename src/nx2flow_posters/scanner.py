@@ -141,16 +141,6 @@ def part_name(name: str) -> _PartName | None:
     return None
 
 
-def plain_name(name: str) -> str:
-    """A file's name without its ending and bracketed tags, like the menu's PlainName."""
-    stem = name
-    dot = stem.rfind(".")
-    if dot > 0:
-        stem = stem[:dot]
-    cleaned = _PLAIN_BRACKETS_RE.sub("", stem).replace("_", " ").strip()
-    return cleaned or name
-
-
 def menu_name(name: str) -> str:
     """The menu's PlainName to the letter: what it files a game with no title id under."""
     stem = name[: name.rfind(".")] if "." in name else name

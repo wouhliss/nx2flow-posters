@@ -7,11 +7,12 @@ import pytest
 from nx2flow_posters.nx2flow import LayoutError, resolve_layout, to_card_path
 from nx2flow_posters.scanner import (
     fnv1a64,
+    file_title_of,
     id_in_name,
+    menu_name,
     nacp_info,
     npdm_program_id,
     part_name,
-    plain_name,
     read_nup,
     scan_games,
     xci_games,
@@ -45,9 +46,10 @@ def test_part_names_follow_nupparts_rules():
     assert part_name("Game.txt") is None
 
 
-def test_plain_name_and_id_in_name():
-    assert plain_name("My_Game [0100abcd00000000][v0].nsp") == "My Game"
-    assert plain_name("Game (USA).nup") == "Game"
+def test_names_of_files_and_id_in_name():
+    assert file_title_of("My_Game [0100abcd00000000][v0].nsp") == "My Game"
+    assert file_title_of("Game (USA).nup") == "Game"
+    assert menu_name("My_Game [0100abcd00000000][v0].nsp") == "My_Game"  # as the menu shows it
     assert id_in_name("Game [0100ABCD00000000].nsp") == "0100abcd00000000"
     assert id_in_name("No id here.nsp") == ""
 

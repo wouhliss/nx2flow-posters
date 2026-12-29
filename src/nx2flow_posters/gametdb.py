@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .http import HttpClient, NetworkError
-from .names import clean_title, loose_words, match_key, numbers, without_edition, words
+from .names import clean_title, loose_words, match_key, numbers, without_edition, without_extras, words
 from .nx2flow import atomic_write_bytes, atomic_write_text, read_settings
 
 GAMETDB_URL = "https://www.gametdb.com/switchtdb.zip?LANG=EN"
@@ -34,8 +34,17 @@ def menu_name_key(name: str) -> str:
     return "".join(ch.lower() for ch in text if ch.isascii() and ch.isalnum())
 
 
-def match_keys(name: str) -> list[str]:
-    """Several sensible keys for a game name, most specific first."""
+def _latin_key(name: str) -> str:
+    """The menu's key, unless it dropped most of the name's letters ("Fit Boxing" of a Japanese title)."""
+    key = menu_name_key(name)
+    return key if len(key) * 2 > len(match_key(name)) else ""
+
+
+def match_keys(name: str, *, articles: bool = True) -> list[str]:
+    """Several sensible keys for a game name, most specific first.
+
+    With ``articles``, also without a leading "The".
+    """
     raw = _TRADEMARKS_RE.sub("", html.unescape(name)).strip()
     if not raw:
         return []
@@ -49,7 +58,7 @@ def match_keys(name: str) -> list[str]:
         key = match_key(variant)
         if key and key not in out:
             out.append(key)
-        if key.startswith("the") and len(key) > 3:
+        if articles and key.startswith("the") and len(key) > 3:
             shorter = key[3:]
             if shorter not in out:
                 out.append(shorter)
@@ -229,7 +238,12 @@ def _code_rank(code: str) -> int:
 
 
 def _is_typo(a: str, b: str) -> bool:
-    return min(len(a), len(b)) >= 4 and difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
+    """One letter more, less or other, or two swapped ("baseball" and "basketball" differ by more)."""
+    if min(len(a), len(b)) < 5 or abs(len(a) - len(b)) > 1:
+        return False
+    start = next((at for at, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    a, b = a[start:], b[start:]
+    return a[1:] == b[1:] or a[1:] == b or a == b[1:] or (a[:2] == b[:2][::-1] and a[2:] == b[2:])
 
 
 @dataclass(frozen=True)
@@ -272,11 +286,10 @@ class GameTDB:
         for game in games:
             self.by_code.setdefault(game.code.upper(), game)
             for name in self._names_of(game):
-                keys = match_keys(name)
-                short = keys[0][3:] if keys and keys[0].startswith("the") else ""
-                for key in keys:
-                    add(self._short_index if key == short else self.match_index, key, game.code)
-                add(self.menu_index, menu_name_key(name), game.code)
+                own_keys = match_keys(name, articles=False)
+                for key in match_keys(name):
+                    add(self.match_index if key in own_keys else self._short_index, key, game.code)
+                add(self.menu_index, _latin_key(name), game.code)
                 loose = loose_words(name)
                 add(self._loose_index, "".join(loose), game.code)
                 add(self._edition_index, "".join(without_edition(loose)), game.code)
@@ -338,20 +351,24 @@ class GameTDB:
             for key in keys:
                 if key in index:
                     return self._best(index[key])
-        # (the menu's key drops letters it doesn't know: of a mostly non-Latin title too little is left)
-        key = menu_name_key(query)
-        if len(key) * 2 > len(match_key(query)):
-            return self._best(self.menu_index.get(key, ()))
-        return ""
+        return self._best(self.menu_index.get(_latin_key(query), ()))
 
     def _match_loose(self, query: str) -> str:
         return self._only_game(self._loose_index.get("".join(loose_words(query)), ()))
 
     def _match_edition(self, query: str) -> str:
         """"Mario Kart 8" for "Mario Kart 8 Deluxe", and the other way round."""
-        key = "".join(without_edition(loose_words(query)))
-        # (the plain game before its other editions)
-        return self._only_game(self._loose_index.get(key, ())) or self._only_game(self._edition_index.get(key, ()))
+        for name in (query, without_extras(query)):
+            key = "".join(without_edition(loose_words(name))) if name else ""
+            # (the plain game before its other editions, of those the plainest)
+            code = self._only_game(self._loose_index.get(key, ())) or min(
+                self._edition_index.get(key, ()),
+                key=lambda code: (len(self.by_code[code.upper()].title), _code_rank(code)),
+                default="",
+            )
+            if code:
+                return code
+        return ""
 
     def _match_series(self, query: str) -> str:
         """"Zelda Breath of the Wild": the end of one title, its series' name cut short.
@@ -359,16 +376,14 @@ class GameTDB:
         Only the end: "Hollow Knight" begins "Hollow Knight: Silksong", another game.
         """
         wanted = loose_words(query)
-        length = sum(map(len, wanted))
-        if len(wanted) < 2:
-            return ""
+        if len(wanted) < 3:
+            return ""  # ("Bridge 3" may well be another game than "Poly Bridge 3")
         found = []
         for game, titles in self._ensure_search_rows():
             for title in titles:
                 if (
                     len(title.loose) > len(wanted)
                     and title.loose[-len(wanted):] == wanted
-                    and (len(wanted) >= 3 or length >= 0.6 * sum(map(len, title.loose)))
                     and numbers(title.loose) == numbers(wanted)
                 ):
                     found.append(game.code)
@@ -396,7 +411,7 @@ class GameTDB:
         found: dict[str, TdbGame] = {}
         for title in dict.fromkeys(clean_title(t) for t in titles if match_key(t)):
             for game in self.search(title, limit=limit) or self._sharing_words(title, limit):
-                found.setdefault(game.code, game)
+                found.setdefault(match_key(game.title), game)  # (one of its regions is enough)
         return list(found.values())[:limit]
 
     def _sharing_words(self, title: str, limit: int) -> list[TdbGame]:
