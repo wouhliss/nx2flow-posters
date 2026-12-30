@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .names import clean_title
+from .names import clean_title, words
 from .nx2flow import Layout, parse_settings, read_settings, to_card_path
 
 MAX_PARTS = 64
@@ -71,10 +71,16 @@ class Game:
     menu_title: str = ""  # The file name as the menu shows it, release tags and all
     other_titles: list[str] = field(default_factory=list)  # Other languages', the user's own name for it
     folder_title: str = ""  # Name of the folder that holds this game alone
+    id_title: str = ""  # Name its title id is listed under, when its files have none
 
     @property
     def has_id(self) -> bool:
         return bool(_GAME_ID_RE.match(self.title_id))
+
+    @property
+    def is_nameless(self) -> bool:
+        """Neither the game nor its file's name says what it is called."""
+        return title_is_placeholder(self.own_title, self.title_id) and title_is_placeholder(self.file_title, self.title_id)
 
     @property
     def is_update(self) -> bool:
@@ -432,8 +438,10 @@ def read_nup(parts: list[Path]) -> tuple[NupFacts, str]:
                 facts_out.version = _decode_text(raw)
         if not facts_out.title:
             raw = fact(pkg, 4)
-            if raw:
-                facts_out.title = _decode_text(raw)
+            title = _decode_text(raw) if raw else ""
+            # (a version number, "327680", where the title belongs: the control data has the real one)
+            if title and not (title_is_placeholder(title) and nacp_info(fact(pkg, 1) or b"")[0]):
+                facts_out.title = title
         if not facts_out.publisher:
             raw = fact(pkg, 5)
             if raw:
@@ -527,19 +535,18 @@ class _Container:
     nameless: bool = False
 
 
-_HEX_ID_TITLE_RE = re.compile(r"^\[?[0-9a-fA-F]{16}\]?$")
+_NUMBER_WORD_RE = re.compile(r"v?\d+|[0-9a-f]{16}")
 
 
 def title_is_placeholder(title: str, title_id: str = "") -> bool:
-    """True for empty titles, bare numbers, or a raw title id used as a name."""
+    """True for empty titles and those of only numbers, versions and title ids ("327680", "[0100...][v65536]")."""
     text = (title or "").strip()
     if not text:
         return True
     if title_id and text.lower() == title_id.lower():
         return True
-    if text.isdigit():
-        return True
-    return bool(_HEX_ID_TITLE_RE.match(text))
+    found = words(text)
+    return bool(found) and all(_NUMBER_WORD_RE.fullmatch(word) for word in found)
 
 
 def _cached_game_metadata(layout: Layout, title_id: str) -> tuple[str, str, str]:
@@ -897,7 +904,8 @@ def _entry_games(
         size = sum(part.size for part in container.parts)
         file_title = file_title_of(container.name)
         title_id = facts.title_id or id_in_name(container.host_path.name)
-        title = facts.title or file_title
+        own_title = "" if title_is_placeholder(facts.title, title_id) else facts.title
+        title = own_title or (facts.title if title_is_placeholder(file_title, title_id) else "") or file_title
         emit(Game(
             host_path=container.host_path,
             card_path=to_card_path(layout, container.host_path),
@@ -911,7 +919,7 @@ def _entry_games(
             icon=facts.icon,
             error="" if facts.container and not error else error,
             note="NUP archive" + (f" ({len(parts)} parts)" if len(parts) > 1 else ""),
-            own_title=facts.title,
+            own_title=own_title,
             file_title=file_title,
             title_unknown=title_is_placeholder(title, title_id),
             menu_title=facts.title or menu_name(container.name),
@@ -1025,23 +1033,29 @@ def _dedupe_updates_and_dlc(games: list[Game]) -> list[Game]:
 
 def _add_titles_around(games: list[Game], layout: Layout) -> None:
     """Titles from beside a game: its own folder's name, and the name the user gave it in the menu."""
-    with_game_folders = {game.host_path.parent for game in games if game.form == "folder"}
-    holders: dict[Path, list[Game]] = {}
+    held: dict[Path, set[str]] = {}  # folder -> the games anywhere in it
     for game in games:
-        if game.form != "folder":
-            holders.setdefault(game.host_path.parent, []).append(game)
-    for folder, inside in holders.items():
         # (a game, its update and its DLC differ in their last four digits)
-        ids = {game.title_id[:12] if game.has_id else game.card_path for game in inside}
-        if folder == layout.games_dir or len(ids) != 1 or folder in with_game_folders:
+        ident = game.title_id[:12] if game.has_id else game.card_path
+        for folder in game.host_path.parents:
+            if folder == layout.games_dir:
+                break
+            held.setdefault(folder, set()).add(ident)
+    for game in games:
+        if game.form == "folder" and not game.title_unknown:
             continue
-        title = clean_title(folder.name)
-        if title_is_placeholder(title, inside[0].title_id):
-            continue
-        for game in inside:
+        for folder in game.host_path.parents:
+            if len(held.get(folder, ())) != 1:
+                break  # (the games folder itself, or a shelf of several games)
+            title = clean_title(folder.name)
+            if title_is_placeholder(title, game.title_id):
+                continue  # "Game/0100.../327680/00": on to the next one up
             game.folder_title = title
             if game.title_unknown:
-                game.title, game.title_unknown = title, False
+                game.title = title
+                # (an unpacked game's info.txt is still to be given its title)
+                game.title_unknown = game.form == "folder"
+            break
 
     given = read_settings(layout.data_dir / "names.txt")
     for game in games:

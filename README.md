@@ -10,6 +10,7 @@ It runs on **Windows, Linux and macOS** with Python 3.10+ and [Pillow](https://p
 - **Metadata** from GameTDB: titles, publisher, developer, release date, genres, players, ratings, descriptions and localized titles stored as JSON in `metadata/`; plus `cache/<id>.nspfacts` so nx2-flow shows clean title/publisher for NSP files without console keys, and `info.txt` title repair for unpacked game folders that have no usable title (optional full metadata fill with `--update-info-txt`).
 - **Offline name index** `covers/gametdb-names.txt` in the menu's own format.
 - **Interactive search for unmatched games**: when no GameTDB entry is found automatically, the tool asks you for a game name, lists matching GameTDB entries to choose from, and offers a SteamGridDB search when GameTDB has no entry at all. Your picks are saved so you are not asked again.
+- **Your own covers**: `--import-covers DIR` takes case wraps and fronts you saved with your browser, matches them to your games by file name, resizes and files them.
 - **View folder pictures** for folders defined in `views.txt` (`folders/<folder name>.png`).
 - Optional `--offline-menu-cfg` to switch `menu.cfg` to offline-only cover behaviour.
 
@@ -26,7 +27,7 @@ From nx2-flow's `menu/source/covers.h`, `covers.cpp`, `style.cpp`, `library.cpp`
 | `/nx2-flow/covers/ids.txt` | Lines `<title id>=<GameTDB code>`. Ties a 16-hex title ID to the code GameTDB files its art under. |
 | `/nx2-flow/covers/gametdb-names.txt` | GameTDB names index (`<code>\t<namekey>`), the menu's fallback when a game has no code. |
 | `/nx2-flow/cache/<title id>.jpg` | Square game icon/tile (the menu only accepts square JPEGs). |
-| `/nx2-flow/cache/<title id>.nspfacts` | Lines `key=value`: `size`, `title`, `publisher`, `version`, etc. If `size` matches the NSP, the menu reads these without needing console keys. |
+| `/nx2-flow/cache/<title id>.nspfacts` | Lines `key=value`. The menu shows its `title` and `publisher`. `size` and `bits` are the console's: once `size` matches the NSP, the menu no longer reads the NSP itself, and `bits=32` marks a 32-bit game. This tool never writes them. |
 | `/nx2-flow/backgrounds/<title id>/<picture>` | A game's own background pictures for a style's `selected` layer. The menu picks one at random; keep them reasonably small. |
 | `/nx2-flow/folders/<folder name>.png` (or `.jpg`) | Square picture for a folder in `views.txt` (`/ \ : * ? " < > |` in the folder name become `_`). |
 | `/nx2-flow/<title id>/info.txt` (in a game folder) | `title_id`, `title`, `publisher`, `version`, etc. for unpacked game folders. |
@@ -107,6 +108,9 @@ export STEAMGRIDDB_API_KEY="your-key"      # PowerShell: $env:STEAMGRIDDB_API_KE
 # Later, with no network at all: refresh metadata/ids from the cached GameTDB list
 ./nx2posters /media/SD/nx2-flow/games --offline
 
+# Use covers you saved in your browser
+./nx2posters /media/SD/nx2-flow/games --import-covers ~/Downloads/covers
+
 # Make the card itself stop attempting online cover lookups
 ./nx2posters /media/SD/nx2-flow/games --offline-menu-cfg
 ```
@@ -121,6 +125,7 @@ The scanner follows nx2-flow's own discovery rules (`menu/source/library.cpp`, `
 - **NSP** files, whole or split (`.nsp.001`, `.nsp.part1`). The title ID comes from the ticket name in the PFS0 header, or from `[0100…]` in the filename. The title is the one the console read with its keys (`cache/<id>.nspfacts`), when it has; otherwise the filename without its release tags (`Super.Mario.Odyssey.NSW-GROUP` is "Super Mario Odyssey").
 - **Game card dumps (`.xci`)**, whole or split. A title ID is read from `[0100…]` in the filename or from the menu's cached `cache/<hash>.xcigames` file. Multi-game dumps cached by the menu are split into their games.
 - **Unpacked game folders** (`exefs/main` or `exefs.nsp` plus `romfs.bin`, `romfs/`, `rom32.map` or `romfs.map`). Metadata is read from `info.txt`, `direct.txt`, `exefs/main.npdm` and `control.nacp` / `control/control.nacp` (including Horizon OS 21+ compressed NACP). If none of those gives a real title, the tool also checks `cache/<title id>.nspfacts` and `cache/library.txt`, and ignores placeholder values such as `title=0100…` or bare numbers. When a folder named only by its title ID/number gets searched interactively, its chosen title is shown everywhere and written into its `info.txt` automatically so nx2-flow shows the real title too. Folder icons (`icon.jpg`, `icon.png`, `icon_*.dat`) are picked up.
+- Numbers, versions and title IDs (`327680`, `[0400…][v65536]`) are never taken for a title. A game whose files hold no other name is called what the nearest folder around it with a real name is called, if no other game is in there. If that isn't a game GameTDB knows, its **title ID** is looked up in [blawar/titledb](https://github.com/blawar/titledb). That list (about 30 MB) is downloaded only when such a game is found, and a small extract of it is cached for later and `--offline` runs. A game that isn't in it is shown by its title ID.
 - A game alone in its folder is also looked up by the folder's name, and any game by the name you gave it in the menu (`names.txt`) and by its title in every language of its control data.
 - Nested folders up to three levels below the games folder (as nx2-flow does). Hidden folders and asset folders (`covers`, `cache`, `styles`, `backgrounds`, `folders`, `metadata`, …) are skipped.
 - NSP updates (ID ending `800`) and DLC that belong to a base game in the same folder are folded into it so they don't produce stray entries.
@@ -173,6 +178,22 @@ echo "0100123456780000=ABCDE" >> /media/SD/nx2-flow/covers/ids.txt
 
 Existing lines in `covers/ids.txt` are never overwritten unless you pass `--rematch-ids` (fresh name matches then replace stale mappings) or name the game with `--assign`, by title or title ID, which always wins. A wrong region or edition can be corrected the same way.
 
+## Importing your own covers
+
+For sites this tool can't download from, or games GameTDB doesn't have, save the pictures into a folder and run:
+
+```bash
+./nx2posters /media/SD/nx2-flow/games --import-covers ~/Downloads/covers
+```
+
+- **Names**: a picture is matched by its file name: the game's title (`Mario Tennis Fever.jpg`, `nsw_mario_tennis_fever_us.jpg`), its title ID (`0400d4201c6ea000.jpg`) or its GameTDB code. Titles are compared as described above, and each match is listed as it is made.
+- **Shapes**: a landscape picture is a whole case wrap (back, spine, front) and is resized to 1294×1000; the front is cut from it. A portrait one is a front cover, 615×1000; if the game has no case wrap from anywhere, one is made around it. Other shapes, such as squares, are left out.
+- JPEG, PNG and WebP are read, in the folder and the folders in it. Of several pictures for the same game, the largest is used. Your files are not changed.
+- An imported picture replaces the one the game has, without `--force`, and later runs keep it. An imported front leaves an existing case wrap as it is. A later `--force` run downloads covers again, so pass `--import-covers` then too.
+- Pictures that weren't used are listed at the end with the reason.
+
+## GameTDB metadata
+
 Metadata written from GameTDB includes: code, title, GameTDB name, type, region, languages, publisher, developer, release date (plus regional dates where present), genres, input/Wi-Fi player counts, play modes, age ratings and descriptors, synopsis, and every localized title/synopsis that has content.
 
 ## Output layout
@@ -187,7 +208,7 @@ covers/
   gametdb-names.txt               GameTDB name index in the menu's format
 cache/
   <title id>.jpg                  256×256 square icons
-  <title id>.nspfacts             size/title/publisher facts the menu reads for NSPs
+  <title id>.nspfacts             title/publisher the menu shows for NSPs
 backgrounds/
   <title id>/sgdb-<id>.jpg        SteamGridDB backgrounds, at most 1920 px wide
 folders/
@@ -229,12 +250,12 @@ Image shapes follow nx2-flow's companion app: wraps are 1294×1000 (front 615 + 
 }
 ```
 
-Each per-game file contains the local scan facts (`sources`, `local_title`, `version`, `publisher`), the full `gametdb` object (including `synopsis` and `locales`), `sgdb_game_id` when a SteamGridDB game was chosen, per-art status (`downloaded` / `existing` / `missing` / `failed` / `skipped` with relative file paths) and any errors for that game. Records are written even for unmatched games, with `gametdb: null`. `gametdb_match` is `gametdb-name`, `gametdb-close` (a close name, see above), `ids.txt`, `assigned`, `manual-search` (interactive GameTDB pick) or `manual` (typed code).
+Each per-game file contains the local scan facts (`sources`, `local_title`, `version`, `publisher`), the full `gametdb` object (including `synopsis` and `locales`), `sgdb_game_id` when a SteamGridDB game was chosen, per-art status (`downloaded` / `imported` / `existing` / `missing` / `failed` / `skipped` with relative file paths) and any errors for that game. Records are written even for unmatched games, with `gametdb: null`. `gametdb_match` is `gametdb-name`, `gametdb-close` (a close name, see above), `ids.txt`, `assigned`, `manual-search` (interactive GameTDB pick) or `manual` (typed code).
 
 ## How existing files are treated
 
-- By default the tool **only fills gaps**: an existing wrap, front cover, icon or background folder is kept and reported as `(kept)`. Existing `covers/ids.txt` mappings and existing `cache/<id>.nspfacts` from the console are preserved; only missing fields are filled in.
-- `--force` downloads and overwrites artwork, cleans up stale `sgdb-*` backgrounds and alternate-extension covers for the same game (so the menu doesn't keep showing an old file filed under the GameTDB code), and rewrites the metadata records. Console-extracted `nspfacts`/`xcigames` data is still preserved when its `size` matches.
+- By default the tool **only fills gaps**: an existing wrap, front cover, icon or background folder is kept and reported as `(kept)`. Existing `covers/ids.txt` mappings and what the console wrote in `cache/<id>.nspfacts` are preserved; only missing fields are filled in. A `size` that an earlier version of this tool wrote there is removed, so that the console reads the NSP and learns whether it is 32-bit.
+- `--force` downloads and overwrites artwork, cleans up stale `sgdb-*` backgrounds and alternate-extension covers for the same game (so the menu doesn't keep showing an old file filed under the GameTDB code), and rewrites the metadata records. Console-extracted `nspfacts`/`xcigames` data is still preserved.
 - Writes are atomic (temporary `.part` file, then replace), so an interrupted run doesn't leave half-written images.
 - `--skip wrap,front,icon,background,metadata,folder-pictures` disables individual kinds (aliases: `covers`, `cover`, `wraps`, `backgrounds`).
 - `--backgrounds N` (default 1) sets how many SteamGridDB heroes to save per game; `--no-backgrounds` disables that entirely.
@@ -290,7 +311,7 @@ For unpacked game folders only, this fills missing `title` and `publisher` (and 
 - Only the **Switch** GameTDB list (`switchtdb.zip`) is used. 3DS, Wii, GameCube, DS and other plugin sites are not downloaded.
 - XCI files contain no plaintext title ID; provide `[0100…]` in the filename or let nx2-flow's `cache/<hash>.xcigames` cache identify them. Without either, only a name-based SteamGridDB background could be filed (under the file's name).
 - Heavily shortened or edited titles (`BOTW`, `Skyrim` for `The Elder Scrolls V: Skyrim`) are suggested at most, not matched automatically; use the interactive search, `--assign` or `ids.txt`.
-- A game absent from GameTDB (for example Pokémon Pokopia in the current list) cannot get GameTDB metadata or a GameTDB code; choose a SteamGridDB search result instead, or add a `code:XXXXX` if one becomes available.
+- A game absent from GameTDB (for example Pokémon Pokopia in the current list) cannot get GameTDB metadata or a GameTDB code; choose a SteamGridDB search result or import a cover instead, or add a `code:XXXXX` if one becomes available.
 - A generic square crop of the front cover is used as an icon only when no real icon is available (no folder/NUP icon, no SteamGridDB square/icon). It is valid for the menu, not always as pretty as the real icon.
 - `--update-info-txt` and the metadata JSON do not make nx2-flow display synopses/genres: those are stored for other tools; nx2-flow's own views show title, publisher, version, art and backgrounds.
 - Homebrew and plugin games are out of scope.
@@ -321,6 +342,8 @@ src/nx2flow_posters/
   scanner.py    NUP/NSP/XCI/folder scanning and header/NACP/NPDM parsing
   names.py      cleaning file/release names, comparing titles
   gametdb.py    GameTDB download/cache, XML parsing, matching, names file, regions
+  titledb.py    names by title id, for games whose files have none
+  importer.py   matching the user's own cover pictures to games
   sgdb.py       SteamGridDB client
   images.py     Pillow conversions (wrap composition, icons, fronts, backgrounds, folder PNGs)
   pipeline.py   orchestration: matching, downloads, ids.txt, nspfacts, metadata, folder pictures

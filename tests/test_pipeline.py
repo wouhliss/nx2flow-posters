@@ -140,8 +140,7 @@ def test_full_pipeline_game_tdb_only(tmp_path: Path):
 
     # NSP facts let the menu show GameTDB's title/publisher without console keys.
     facts = (data / "cache" / f"{other_id}.nspfacts").read_text(encoding="utf-8")
-    nsp_size = (games_dir / "Other Game [0100bbbb00000000].nsp").stat().st_size
-    assert f"size={nsp_size}" in facts and "title=Other Game" in facts and "publisher=Other Publisher" in facts
+    assert facts.splitlines() == ["title=Other Game", "publisher=Other Publisher"]
     assert report.nsp_facts_written == 1
     assert not (data / "cache" / f"{fresh_id}.nspfacts").exists()  # folder game, not NSP
 
@@ -420,11 +419,16 @@ def test_nsp_facts_preserve_console_data_and_can_be_disabled(tmp_path: Path):
     assert "bits=64" in merged and "version=1.0.0" in merged
     assert "title=Other Game" in merged and "publisher=Other Publisher" in merged
 
-    # A stale size is replaced so the menu will not apply it to a different dump.
-    facts_path.write_text("size=1\ntitle=Stale\n", encoding="utf-8")
+    # Written with a size by an earlier version of this tool, which keeps the console from ever
+    # reading the NSP and learning that it is 32-bit: the size goes.
+    facts_path.write_text(f"size={nsp_size}\ntitle=Stale\n", encoding="utf-8")
     run(_options(root, cache, skip=set(skip_art), jobs=1), http=FakeHttp({}), reporter=Reporter(quiet=True))
-    replaced = facts_path.read_text(encoding="utf-8")
-    assert f"size={nsp_size}" in replaced and "Stale" not in replaced
+    assert facts_path.read_text(encoding="utf-8").splitlines() == ["title=Other Game", "publisher=Other Publisher"]
+
+    # A 32-bit game the console has read stays one.
+    facts_path.write_text(f"aspace=0\nbits=32\nsize={nsp_size}\n", encoding="utf-8")
+    run(_options(root, cache, skip=set(skip_art), jobs=1), http=FakeHttp({}), reporter=Reporter(quiet=True))
+    assert "bits=32" in facts_path.read_text(encoding="utf-8") and f"size={nsp_size}" in facts_path.read_text(encoding="utf-8")
 
     # Disabled: the facts file is left untouched.
     facts_path.unlink()

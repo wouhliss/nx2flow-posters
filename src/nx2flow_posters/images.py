@@ -12,6 +12,7 @@ Shapes mirror nx2-flow and its companion app:
 from __future__ import annotations
 
 import io
+from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
@@ -53,6 +54,17 @@ def _open(source: bytes | bytearray | memoryview | str) -> Image.Image:
         return image
     except Exception as exc:  # Pillow raises several unrelated types.
         raise ImageProblem(f"not a picture this tool can read: {exc}") from exc
+
+
+def picture_size(path: Path) -> tuple[int, int]:
+    """Width and height of a picture file, as it is shown; its pixels aren't read."""
+    try:
+        with Image.open(path) as image:
+            width, height = image.size
+            turned = image.getexif().get(0x0112, 1) in (5, 6, 7, 8)
+    except Exception as exc:  # Pillow raises several unrelated types.
+        raise ImageProblem(f"not a picture this tool can read: {exc}") from exc
+    return (height, width) if turned else (width, height)
 
 
 def _to_rgba(image: Image.Image) -> Image.Image:
@@ -250,6 +262,12 @@ def make_front(source: bytes | str) -> bytes:
     image = _open(source)
     face = flatten(cover_crop(_to_rgba(image), FRONT_WIDTH, FRONT_HEIGHT), (0, 0, 0))
     return _encode_jpeg(face, 90)
+
+
+def make_wrap(source: bytes | str) -> bytes:
+    """A scanned case wrap as the 1294x1000 JPEG the menu turns; its spine stays in the middle."""
+    image = _open(source)
+    return _encode_jpeg(flatten(cover_crop(_to_rgba(image), WRAP_WIDTH, WRAP_HEIGHT), (0, 0, 0)), 92)
 
 
 def front_from_wrap(source: bytes | str) -> bytes:
