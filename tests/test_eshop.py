@@ -59,7 +59,7 @@ def _sports_resort(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
 def test_numbered_update_folder_is_named_by_title_id_without_asking(tmp_path: Path):
     root, data, top, cache = _sports_resort(tmp_path)
     report = run(
-        _options(root, cache, interactive=True, backgrounds=2),
+        _options(root, cache, interactive=True, ask_covers=False, backgrounds=2),
         http=FakeHttp(_routes(_entry(RESORT, "Nintendo Switch Sports Resort\u2122"))),
         reporter=Reporter(quiet=True),
         input_fn=_never_ask,
