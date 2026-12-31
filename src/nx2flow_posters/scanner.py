@@ -54,7 +54,7 @@ class ScanError(Exception):
 class Game:
     host_path: Path
     card_path: str
-    form: str  # "nup", "nsp", "xci" or "folder"
+    form: str  # "nup", "nsp", "xci", "folder" or "disc" (discs.py)
     title: str
     title_id: str = ""
     publisher: str = ""
@@ -72,6 +72,10 @@ class Game:
     other_titles: list[str] = field(default_factory=list)  # Other languages', the user's own name for it
     folder_title: str = ""  # Name of the folder that holds this game alone
     id_title: str = ""  # Name its title id is listed under, when its files have none
+    console: str = ""  # "GameCube" or "Wii", for a disc
+    disc_code: str = ""  # Its code there, "RMCP01"
+    menu_reads_code: bool = True  # False: the menu can't read that code from the file
+    ids_keys: list[str] = field(default_factory=list)  # What covers/ids.txt calls it
 
     @property
     def has_id(self) -> bool:
@@ -1083,6 +1087,8 @@ def scan_games(layout: Layout) -> tuple[list[Game], list[str]]:
         games.append(game)
 
     games_dir = layout.games_dir
+    if not games_dir.exists():
+        return [], []  # (a card with GameCube and Wii games alone: see resolve_layout)
     if is_game_folder(games_dir):
         emit(_read_folder_game(games_dir, layout, to_card_path(layout, games_dir)))
     else:

@@ -19,7 +19,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nx2flow-posters",
         description=(
-            "Scan an nx2-flow games folder, download covers, icons, backgrounds and metadata from "
+            "Scan an nx2-flow games folder, and the card's GameCube and Wii games, download covers, icons, backgrounds and metadata from "
             "GameTDB, the Nintendo eShop and Steam (no key needed), and lay everything out on the "
             "SD card so nx2-flow's views look complete without the console going online."
         ),

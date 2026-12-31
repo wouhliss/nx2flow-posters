@@ -211,6 +211,22 @@ def _games_from_menu_cfg(data_dir: Path, card_root: Path | None) -> Path | None:
     return data_dir / configured
 
 
+def _disc_folders(card_root: Path | None, data_dir: Path) -> list[Path]:
+    from .discs import disc_folders  # (it needs this module itself)
+
+    return disc_folders(card_root, data_dir)
+
+
+def _card_of_disc_folder(given: Path) -> Path | None:
+    """The card ``given`` is on, when it is, holds or is in one of its folders of GameCube and Wii games."""
+    for root in given.parents:
+        if _looks_like_data_dir(root / DATA_DIR_NAME):
+            for folder in _disc_folders(root, root / DATA_DIR_NAME):
+                if folder == given or folder in given.parents or given in folder.parents:
+                    return root
+    return None
+
+
 def resolve_layout(
     path: str | os.PathLike[str] | None = None,
     *,
@@ -225,6 +241,7 @@ def resolve_layout(
     * an SD-card root that contains ``nx2-flow/``;
     * the ``nx2-flow`` data folder itself (``covers/``, ``cache/``, ``games/``);
     * a ``games`` folder inside ``nx2-flow/`` (or any other games folder);
+    * a card's folder of GameCube and Wii games (``/games/wii``);
     * ``--card`` / ``--out`` / ``--games`` for explicit control.
     """
     if card is not None and path is not None:
@@ -269,9 +286,10 @@ def resolve_layout(
             card_root = given.parent if (given.parent / DATA_DIR_NAME).resolve() == given else None
         else:
             # A plain games folder. Stage assets in <folder>/nx2-flow unless
-            # --out/--card says where they really belong.
-            card_root = given
-            data_dir = given / DATA_DIR_NAME
+            # --out/--card says where they really belong, or it is a card's
+            # folder of GameCube and Wii games (E:\games\wii).
+            card_root = _card_of_disc_folder(given) or given
+            data_dir = card_root / DATA_DIR_NAME
             games_dir = given
 
     if data_dir is None:
@@ -288,9 +306,9 @@ def resolve_layout(
         configured = _games_from_menu_cfg(data_dir, card_root) if (data_dir / MENU_CFG).exists() else None
         games_dir = configured if configured is not None else data_dir / "games"
 
-    if not games_dir.exists():
+    if not games_dir.exists() and (games is not None or not _disc_folders(card_root, data_dir)):
         raise LayoutError(f"games folder does not exist: {games_dir}")
-    if not games_dir.is_dir():
+    if games_dir.exists() and not games_dir.is_dir():
         raise LayoutError(f"games path is not a folder: {games_dir}")
     games_dir = games_dir.resolve()
 

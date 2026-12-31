@@ -219,3 +219,37 @@ def write_tdb_cache(cache_dir: Path, entries: list[dict]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(make_tdb_zip(entries))
     return path
+
+
+def disc_header(code: str, title: bytes, *, wii: bool) -> bytes:
+    head = bytearray(0x440)
+    head[:6] = code.encode()
+    if wii:
+        head[0x18:0x1C] = b"\x5d\x1c\x9e\xa3"
+    else:
+        head[0x1C:0x20] = b"\xc2\x33\x9f\x3d"
+    head[0x20 : 0x20 + len(title)] = title
+    return bytes(head)
+
+
+def make_wbfs(header: bytes) -> bytes:
+    return (b"WBFS" + bytes(4) + bytes([9, 21])).ljust(512, b"\0") + header
+
+
+def make_rvz(header: bytes, *, wii: bool) -> bytes:
+    return b"RVZ\x01" + bytes(0x44) + struct.pack(">IIII", 2 if wii else 1, 5, 5, 0) + header[:0x80] + bytes(0x40)
+
+
+def make_gcz(header: bytes, *, packed: bool = True) -> bytes:
+    block = header.ljust(0x8000, b"\0")
+    data = zlib.compress(block) if packed else block
+    return struct.pack("<IIQQIIQI", 0xB10BC001, 0, len(data), len(block), len(block), 1, 0 if packed else 1 << 63, 0) + data
+
+
+def make_tgc(header: bytes) -> bytes:
+    return struct.pack(">III", 0xAE0F38A2, 0, 0x8000).ljust(0x8000, b"\0") + header
+
+
+def make_wad(code: str) -> bytes:
+    head = struct.pack(">I4sIIII", 0x20, b"Is\0\0", 0xA00, 0, 0x2A4, 0x208).ljust(0x40, b"\0")
+    return head + bytes(0xA00) + bytes(0x2C0) + (bytes(0x18C) + bytes.fromhex("00010001") + code.encode()).ljust(0x208, b"\0")

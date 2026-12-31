@@ -10,16 +10,20 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
-from .gametdb import GameTDB, TdbGame
+from .gametdb import GameTDB, TdbGame, TdbMatch
 from .images import ImageProblem, picture_size
 from .names import clean_title, words
 
 PICTURE_ENDINGS = (".jpg", ".jpeg", ".png", ".webp")
 
 _TITLE_ID_RE = re.compile(r"(?<![0-9a-f])0[0-9a-f]{15}(?![0-9a-f])", re.IGNORECASE)
-_PLATFORM = r"(?:(?:nintendo )?switch(?: 2)?|nsw2?|ns2?|sw2?)"
+_DISC_PLATFORM = r"(?:(?:nintendo )?(?:wii|gamecube|game cube)|gcn?|ngc)"
+_SWITCH_PLATFORM = r"(?:(?:nintendo )?switch(?: 2)?|nsw2?|ns2?|sw2?)"
+_PLATFORM = rf"(?:{_SWITCH_PLATFORM}|{_DISC_PLATFORM})"
+_DISC_WORD_RE = re.compile(rf"\b{_DISC_PLATFORM}\b")
+_SWITCH_WORD_RE = re.compile(rf"\b{_SWITCH_PLATFORM}\b")
 _BEFORE_RE = re.compile(rf"^{_PLATFORM} ")
 _AFTER_RE = re.compile(
     rf" (?:{_PLATFORM}|covers?|front|full|wrap|case|box|boxart|art|artwork|insert|scan|hq"
@@ -35,6 +39,7 @@ class LibraryGame:
     title_id: str
     code: str
     names: list[str]
+    console: str = ""  # "GameCube", "Wii", or "" for the Switch
 
 
 @dataclass
@@ -99,10 +104,21 @@ def plan_import(pictures: list[Path], library: list[LibraryGame]) -> ImportPlan:
     by_id = {game.title_id.lower(): game.key for game in library if game.title_id}
     by_code = {game.code.upper(): game.key for game in library if game.code}
     # The names are compared as GameTDB's are: the library as such a list, a game's place in it its code.
-    names = GameTDB([
-        TdbGame(code=f"{place}A", raw_name=game.names[0], locales={str(k): {"title": name} for k, name in enumerate(game.names)})
-        for place, game in enumerate(library) if game.names
-    ])
+    def list_of(wanted: Callable[[LibraryGame], bool]) -> GameTDB:
+        return GameTDB([
+            TdbGame(code=f"{place}A", raw_name=game.names[0], locales={str(k): {"title": name} for k, name in enumerate(game.names)})
+            for place, game in enumerate(library) if game.names and wanted(game)
+        ])
+
+    every = list_of(lambda game: True)
+    # (a game can be there for two consoles: "gc_resident_evil_4_us" is the GameCube's)
+    discs, switch = list_of(lambda game: bool(game.console)), list_of(lambda game: not game.console)
+
+    def match(stem: str) -> TdbMatch | None:
+        tried = names_in(stem)
+        name = " ".join(words(clean_title(stem)))
+        own = discs if _DISC_WORD_RE.search(name) else switch if _SWITCH_WORD_RE.search(name) else None
+        return (own.match(tried) if own is not None else None) or every.match(tried)
 
     for path in pictures:
         exact = True
@@ -112,9 +128,9 @@ def plan_import(pictures: list[Path], library: list[LibraryGame]) -> ImportPlan:
         else:
             key = by_code.get(path.stem.strip().upper(), "")
             if not key:
-                match = names.match(names_in(path.stem))
-                if match:
-                    key, exact = library[int(match.code[:-1])].key, match.exact
+                found = match(path.stem)
+                if found:
+                    key, exact = library[int(found.code[:-1])].key, found.exact
         if not key:
             plan.problems.append(f"{path.name}: no game of this library goes by that name")
             continue

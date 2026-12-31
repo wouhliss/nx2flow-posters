@@ -4,6 +4,7 @@ Shapes mirror nx2-flow and its companion app:
 
 * case wrap: 1294x1000 (front 615, spine 64, back 615), JPEG;
 * flat front: 615x1000, JPEG;
+* a GameCube or Wii case is wider: wrap 1506x1000 (715 + 76 + 715), front 715x1000;
 * icon / home tile: 256x256 square JPEG (the menu ignores any other shape);
 * background: at most 1920 px wide, JPEG;
 * folder picture: 256x256 square PNG.
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import io
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,24 @@ BACKGROUND_MAX_WIDTH = 1920
 FOLDER_PICTURE_SIZE = 256
 
 _RESAMPLE = Image.Resampling.LANCZOS
+
+
+@dataclass(frozen=True)
+class CaseShape:
+    """A console's case, in pixels at 1000 high."""
+
+    face: int
+    spine: int
+    height: int = WRAP_HEIGHT
+
+    @property
+    def width(self) -> int:
+        return self.face * 2 + self.spine
+
+
+SWITCH_CASE = CaseShape(FACE_WIDTH, SPINE_WIDTH)
+# 135 x 190 mm; its spine has the share of the width that GameTDB's wraps and the menu's drawing give it.
+DISC_CASE = CaseShape(715, 76)
 
 
 class ImageProblem(Exception):
@@ -194,6 +214,7 @@ def compose_wrap(
     hero: bytes | str | None = None,
     logo: bytes | str | None = None,
     title: str = "",
+    case: CaseShape = SWITCH_CASE,
 ) -> bytes:
     """Build a full case wrap (back + spine + front) from a portrait cover.
 
@@ -202,23 +223,24 @@ def compose_wrap(
     the cover's tinted average colour and the rotated logo (or the title); the
     front is the cover as it is.
     """
+    face, spine = case.face, case.spine
     front_src = _open(front)
     hero_src = _open(hero) if hero else None
     logo_src = _open(logo) if logo else None
 
-    front_face = flatten(cover_crop(_to_rgba(front_src), FACE_WIDTH, WRAP_HEIGHT), (0, 0, 0))
+    front_face = flatten(cover_crop(_to_rgba(front_src), face, case.height), (0, 0, 0))
     tint = _average_colour(front_face)
-    wrap = Image.new("RGB", (WRAP_WIDTH, WRAP_HEIGHT), (0, 0, 0))
+    wrap = Image.new("RGB", (case.width, case.height), (0, 0, 0))
 
     # Back.
-    small = front_face.resize((max(1, FACE_WIDTH // 4), max(1, WRAP_HEIGHT // 4)), _RESAMPLE)
+    small = front_face.resize((max(1, face // 4), max(1, case.height // 4)), _RESAMPLE)
     blurred = small.filter(ImageFilter.GaussianBlur(radius=6))
-    back = blurred.resize((FACE_WIDTH, WRAP_HEIGHT), _RESAMPLE)
+    back = blurred.resize((face, case.height), _RESAMPLE)
     back = ImageEnhance.Brightness(back).enhance(0.45)
     wrap.paste(back, (0, 0))
 
     if hero_src is not None:
-        band_w = FACE_WIDTH - 60
+        band_w = face - 60
         band_h = int(round(band_w * 0.56))
         band = flatten(cover_crop(_to_rgba(hero_src), band_w, band_h), (0, 0, 0))
         wrap.paste(band, (30, 420))
@@ -226,66 +248,69 @@ def compose_wrap(
 
     if logo_src is not None:
         logo_rgba = _to_rgba(logo_src)
-        fitted = fit_inside(logo_rgba, FACE_WIDTH - 120, 260)
-        _alpha_composite(wrap, fitted, ((FACE_WIDTH - fitted.width) // 2, 70 + (260 - fitted.height) // 2))
+        fitted = fit_inside(logo_rgba, face - 120, 260)
+        _alpha_composite(wrap, fitted, ((face - fitted.width) // 2, 70 + (260 - fitted.height) // 2))
     elif title:
-        text_layer = Image.new("RGBA", (FACE_WIDTH, 260), (0, 0, 0, 0))
-        _draw_centered_text(text_layer, title, FACE_WIDTH // 2, 120, FACE_WIDTH - 60)
+        text_layer = Image.new("RGBA", (face, 260), (0, 0, 0, 0))
+        _draw_centered_text(text_layer, title, face // 2, 120, face - 60)
         _alpha_composite(wrap, text_layer, (0, 70))
 
     # Spine.
     ImageDraw.Draw(wrap).rectangle(
-        (FACE_WIDTH, 0, FACE_WIDTH + SPINE_WIDTH - 1, WRAP_HEIGHT - 1),
+        (face, 0, face + spine - 1, case.height - 1),
         fill=_shade(tint, 0.55),
     )
     along: Image.Image | None = None
     if logo_src is not None:
         rotated = _to_rgba(logo_src).rotate(90, expand=True)
-        along = fit_inside(rotated, SPINE_WIDTH - 14, WRAP_HEIGHT - 260)
+        along = fit_inside(rotated, spine - 14, case.height - 260)
     elif title:
-        along = _rotated_title_strip(title, SPINE_WIDTH - 18, WRAP_HEIGHT - 260)
+        along = _rotated_title_strip(title, spine - 18, case.height - 260)
     if along is not None:
         _alpha_composite(
             wrap,
             along,
             (
-                FACE_WIDTH + (SPINE_WIDTH - along.width) // 2,
-                150 + (WRAP_HEIGHT - 260 - along.height) // 2,
+                face + (spine - along.width) // 2,
+                150 + (case.height - 260 - along.height) // 2,
             ),
         )
 
     # Front face.
-    wrap.paste(front_face, (FACE_WIDTH + SPINE_WIDTH, 0))
+    wrap.paste(front_face, (face + spine, 0))
     return _encode_jpeg(wrap, 90)
 
 
-def make_front(source: bytes | str) -> bytes:
-    """Flat cover 615x1000 JPEG."""
+def make_front(source: bytes | str, case: CaseShape = SWITCH_CASE) -> bytes:
+    """Flat cover JPEG, 615x1000 for a Switch case."""
     image = _open(source)
-    face = flatten(cover_crop(_to_rgba(image), FRONT_WIDTH, FRONT_HEIGHT), (0, 0, 0))
+    face = flatten(cover_crop(_to_rgba(image), case.face, case.height), (0, 0, 0))
     return _encode_jpeg(face, 90)
 
 
-def make_poster(picture: bytes | str) -> bytes:
-    """A 615x1000 cover made of a picture of another shape, all of it kept, over a blurred copy of itself."""
+def make_poster(picture: bytes | str, case: CaseShape = SWITCH_CASE) -> bytes:
+    """A cover made of a picture of another shape, all of it kept, over a blurred copy of itself."""
     image = flatten(_to_rgba(_open(picture)), (0, 0, 0))
-    small = cover_crop(image, FRONT_WIDTH // 4, FRONT_HEIGHT // 4).filter(ImageFilter.GaussianBlur(radius=8))
-    poster = ImageEnhance.Brightness(small.resize((FRONT_WIDTH, FRONT_HEIGHT), _RESAMPLE)).enhance(0.6)
-    face = fit_inside(image, FRONT_WIDTH, FRONT_HEIGHT)
-    poster.paste(face, ((FRONT_WIDTH - face.width) // 2, (FRONT_HEIGHT - face.height) // 2))
+    small = cover_crop(image, case.face // 4, case.height // 4).filter(ImageFilter.GaussianBlur(radius=8))
+    poster = ImageEnhance.Brightness(small.resize((case.face, case.height), _RESAMPLE)).enhance(0.6)
+    whole = fit_inside(image, case.face, case.height)
+    poster.paste(whole, ((case.face - whole.width) // 2, (case.height - whole.height) // 2))
     return _encode_jpeg(poster, 92)
 
 
-def make_wrap(source: bytes | str) -> bytes:
-    """A scanned case wrap as the 1294x1000 JPEG the menu turns; its spine stays in the middle."""
+def make_wrap(source: bytes | str, case: CaseShape = SWITCH_CASE) -> bytes:
+    """A scanned case wrap as the JPEG the menu turns, 1294x1000 for a Switch case; its spine stays in the middle."""
     image = _open(source)
-    return _encode_jpeg(flatten(cover_crop(_to_rgba(image), WRAP_WIDTH, WRAP_HEIGHT), (0, 0, 0)), 92)
+    return _encode_jpeg(flatten(cover_crop(_to_rgba(image), case.width, case.height), (0, 0, 0)), 92)
 
 
-def front_from_wrap(source: bytes | str) -> bytes:
-    """Cut the front face out of a 1294x1000 GameTDB-style wrap, as a 615x1000 JPEG."""
+def front_from_wrap(source: bytes | str, case: CaseShape = SWITCH_CASE) -> bytes:
+    """Cut the front face out of a GameTDB-style wrap: a 615x1000 JPEG, or for other cases as large as it is there."""
     image = _open(source)
     rgba = _to_rgba(image)
+    if case != SWITCH_CASE:
+        start = round(rgba.width * (1 - case.face / case.width))
+        return _encode_jpeg(flatten(rgba.crop((start, 0, rgba.width, rgba.height)), (0, 0, 0)), 90)
     if rgba.width > FACE_WIDTH + SPINE_WIDTH:
         start = rgba.width - FACE_WIDTH
         front = rgba.crop((start, 0, start + FACE_WIDTH, min(rgba.height, FRONT_HEIGHT)))
