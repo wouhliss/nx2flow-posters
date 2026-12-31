@@ -7,12 +7,13 @@ import re
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from . import APP_NAME, __version__
+from .byhand import ask_for_covers
 from .eshop import EshopCatalog, EshopGame
 from .gametdb import (
     GameTDB,
@@ -36,8 +37,9 @@ from .images import (
     make_poster,
     make_square_png,
     make_wrap,
+    picture_size,
 )
-from .importer import ImportPlan, LibraryGame, find_pictures, plan_import
+from .importer import ImportPlan, LibraryGame, find_pictures, picture_kind, plan_import
 from .nx2flow import (
     Layout,
     atomic_write_bytes,
@@ -125,6 +127,7 @@ class Options:
     quiet: bool = False
     verbose: bool = False
     import_covers: Path | None = None  # Folder of cover pictures saved by the user
+    ask_covers: bool = True  # When interactive: ask for covers saved by hand, for games without a real one
 
 
 @dataclass
@@ -638,11 +641,20 @@ def _import_picture(target: Target, kind: str, convert: Callable[[str], bytes], 
         return None
 
 
-def _plan_covers(ctx: _Context, targets: list[Target]) -> ImportPlan:
-    """Match the pictures of --import-covers to ``targets``, and say what goes where."""
-    folder = ctx.options.import_covers
-    assert folder is not None
-    own_folders = [ctx.data_dir / name for name in ("covers", "cache", "backgrounds", "folders")]
+def _cover_source(ctx: _Context, target: Target, kind: str) -> str:
+    """Where the cover on the card came from, as an earlier run noted: imported, gametdb, made, or '' (not known)."""
+    path = ctx.data_dir / "metadata" / f"{window_safe_filename(target.art_id)}.json"
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))["art"][kind]
+        if entry.get("source"):
+            return str(entry["source"])
+        return "imported" if entry.get("status") == "imported" else ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+
+
+def _library_games(ctx: _Context, targets: list[Target]) -> list[LibraryGame]:
+    """``targets`` as pictures are matched to them."""
     library: list[LibraryGame] = []
     for target in targets:
         tdb = ctx.db.get(target.code) if target.code else None
@@ -651,7 +663,13 @@ def _plan_covers(ctx: _Context, targets: list[Target]) -> ImportPlan:
             names += [tdb.title, *(locale.get("title", "") for locale in tdb.locales.values())]
         names = [name for name in dict.fromkeys(names) if name and not title_is_placeholder(name, target.title_id)]
         library.append(LibraryGame(key=target.key, title_id=target.title_id, code=target.code, names=names))
-    plan = plan_import(find_pictures(folder, leave_out=own_folders), library)
+    return library
+
+
+def _plan_covers(ctx: _Context, targets: list[Target], folder: Path) -> ImportPlan:
+    """Match the pictures of ``folder`` to ``targets``, and say what goes where."""
+    own_folders = [ctx.data_dir / name for name in ("covers", "cache", "backgrounds", "folders")]
+    plan = plan_import(find_pictures(folder, leave_out=own_folders), _library_games(ctx, targets))
     ctx.reporter.info(f"Importing covers from {folder}: {plan.pictures} picture{'' if plan.pictures == 1 else 's'} found.")
     for target in targets:
         for kind, cover in plan.covers.get(target.key, {}).items():
@@ -660,6 +678,85 @@ def _plan_covers(ctx: _Context, targets: list[Target]) -> ImportPlan:
             check = "" if cover.exact else " (names differ, please check)"
             ctx.reporter.info(f"  {cover.path.name} -> {_display_title(target)}, {label}{check}")
     return plan
+
+
+def _lacks_real_cover(result: TargetResult) -> bool:
+    wrap = result.art.get("wrap") or {}
+    if wrap.get("status") == "skipped":
+        return False
+    # (a cover from before sources were noted can't be GameTDB's when the game has no code there)
+    return not wrap.get("file") or wrap.get("source") == "made" or (not wrap.get("source") and not result.target.code)
+
+
+def _ask_for_covers(ctx: _Context, results: list[TargetResult], input_fn: Any, say: Any) -> None:
+    """Have the user download the covers no source has, and import them from where they were saved."""
+    by_key = {result.target.key: result for result in results}
+    # (what else is missing was looked for already)
+    importing = replace(ctx, options=replace(ctx.options, force=False, skip=ctx.options.skip | {"icon", "background"}))
+
+    def ask(prompt: str) -> str | None:
+        try:
+            return input_fn(prompt)
+        except (EOFError, KeyboardInterrupt):
+            return None
+
+    def lacking() -> list[TargetResult]:
+        return [result for result in results if _lacks_real_cover(result)]
+
+    def use(result: TargetResult, pictures: dict[str, Path]) -> None:
+        result.target.imported = pictures
+        before = len(result.errors)
+        art = _process_target(importing, result.target)
+        result.errors.extend(art.errors)
+        result.art.update({kind: art.art[kind] for kind in ("wrap", "front") if kind in art.art})
+        name = _display_title(result.target)
+        if any((result.art.get(kind) or {}).get("status") == "imported" for kind in pictures):
+            say(f"  {name}: {', '.join(path.name for path in pictures.values())} imported.")
+        for error in result.errors[before:]:
+            say(f"  {name}: {error}")
+
+    def take(path: Path) -> None:
+        waiting = lacking()
+        if path.is_file():
+            pictures = [path]
+        else:
+            own_folders = [ctx.data_dir / name for name in ("covers", "cache", "backgrounds", "folders")]
+            pictures = find_pictures(path, leave_out=own_folders)
+        # Matched against every game, so that another game's cover isn't taken for the nearest one here.
+        plan = plan_import(pictures, _library_games(ctx, [result.target for result in results]))
+        wanted = {result.target.key for result in waiting}
+        found = {key: kinds for key, kinds in plan.covers.items() if key in wanted}
+        for key, kinds in found.items():
+            unsure = [cover for cover in kinds.values() if not cover.exact]
+            if unsure:
+                names = ", ".join(cover.path.name for cover in unsure)
+                answer = ask(f"  Is {names} the cover of {_display_title(by_key[key].target)}? [Y/n]: ")
+                if answer is None or answer.strip().lower() not in ("", "y", "yes"):
+                    kinds = {kind: cover for kind, cover in kinds.items() if cover.exact}
+            if kinds:
+                use(by_key[key], {kind: cover.path for kind, cover in kinds.items()})
+        if found:
+            return
+        if len(pictures) != 1 or not path.is_file():
+            say(f"  {len(pictures)} picture{'' if len(pictures) == 1 else 's'} there, none named like one of these games.")
+            say("  Give one picture's own path to choose its game yourself.")
+            return
+        # One picture, and its name doesn't tell: the user does.
+        try:
+            width, height = picture_size(path)
+        except ImageProblem as exc:
+            say(f"  {path.name}: {exc}")
+            return
+        kind = picture_kind(width, height)
+        if not kind:
+            say(f"  {path.name}: {width}x{height} is neither the shape of a case wrap nor of a front cover.")
+            return
+        answer = (ask(f"  Which game is {path.name} for? Its number above [Enter = none]: ") or "").strip()
+        if answer.isdigit() and 1 <= int(answer) <= len(waiting):
+            use(waiting[int(answer) - 1], {kind: path})
+
+    if lacking():
+        ask_for_covers(lambda: [_display_title(result.target) for result in lacking()], take, ask, say)
 
 
 def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
@@ -685,8 +782,13 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
     if own_wrap is not None and own_front is None:
         own_front = front_from_wrap(own_wrap)
 
-    existing_wrap = None if force or own_wrap else _first_existing_bases(wrap_bases)
-    existing_front = None if force or own_front else _first_existing_bases(front_bases)
+    # What the user downloaded by hand is kept even with --force: no source has it. A made-up wrap
+    # gives way to one made around the user's own front.
+    wrap_source, front_source = _cover_source(ctx, target, "wrap"), _cover_source(ctx, target, "front")
+    replace_wrap = own_wrap or (force and wrap_source != "imported") or (own_front and wrap_source == "made")
+    replace_front = own_front or (force and front_source != "imported")
+    existing_wrap = None if replace_wrap else _first_existing_bases(wrap_bases)
+    existing_front = None if replace_front else _first_existing_bases(front_bases)
     existing_icon = None
     if want_icon:
         candidate = icon_dest
@@ -827,8 +929,10 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
                     result.errors.append(f"compose wrap: {exc}")
             if wrap_bytes is not None:
                 _save_wrap_or_front(ctx, target, "wrap", wrap_bytes, wrap_bases, wrap_dest, art, imported=own_wrap is not None)
+                wrap_source = "imported" if own_front is not None else "gametdb" if tdb_wrap is not None else "made"
             else:
                 art["wrap"] = {"status": "missing", "file": None, "error": None}
+        art["wrap"]["source"] = wrap_source if art["wrap"]["file"] else None
 
     # ---- Front ------------------------------------------------------------
     front_bytes: bytes | None = None
@@ -863,6 +967,9 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
                     front_file = front_dest
             else:
                 art["front"] = {"status": "missing", "file": None, "error": None}
+        if existing_front is None:
+            front_source = "imported" if own_front is not None else "gametdb" if tdb_front is not None or tdb_wrap is not None else "made"
+        art["front"]["source"] = front_source if art["front"]["file"] else None
 
     # If wrap is being composed and we had not loaded cover yet (cover only
     # needed for wrap): the block above already loaded it. If front needed it
@@ -1743,7 +1850,7 @@ def run(
 
     if options.import_covers is not None:
         # (after the search above: by then a game may have its real name)
-        report.import_problems = _plan_covers(ctx, targets).problems
+        report.import_problems = _plan_covers(ctx, targets, options.import_covers).problems
         for problem in report.import_problems:
             reporter.warn(f"cover not imported: {problem}")
 
@@ -1786,6 +1893,8 @@ def run(
                 log_result(result)
 
     results.sort(key=lambda r: r.target.index)
+    if options.interactive and options.ask_covers:
+        _ask_for_covers(ctx, results, input_fn, output_fn)
     report.results = results
     for result in results:
         report.errors.extend(f"{_display_title(result.target)}: {e}" for e in result.errors)

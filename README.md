@@ -199,7 +199,27 @@ echo "0100123456780000=ABCDE" >> /media/SD/nx2-flow/covers/ids.txt
 
 Existing lines in `covers/ids.txt` are never overwritten unless you pass `--rematch-ids` (fresh name matches then replace stale mappings) or name the game with `--assign`, by title or title ID, which always wins. A wrong region or edition can be corrected the same way.
 
-## Importing your own covers
+## Covers you download by hand
+
+[The Cover Project](https://www.thecoverproject.net/) has scans of many real case covers, Switch 2 included, but only lets people in, not tools. So this tool never contacts it. When a run in a terminal ends with games that have no real case cover, it lists them and asks:
+
+```text
+2 games have no real case cover, only a made-up one or none:
+   1. Mario Tennis Fever
+      https://www.thecoverproject.net/view.php?searchstring=Mario+Tennis+Fever
+   2. Pokémon Pokopia
+      https://www.thecoverproject.net/view.php?searchstring=Pok%C3%A9mon+Pokopia
+  Download the covers you want in your browser, then give the folder they are in.
+  Folder or file [Enter = finish, 'o' = open the pages in your browser, 'd' = your Downloads folder]:
+```
+
+- `o` opens the pages for you. Leave the tool waiting while you download.
+- Give a folder, and every picture named like one of these games is imported. The names the site gives its files are fine. A name that only comes close is asked about first.
+- Give a single picture whose name says nothing, and you choose its game by number.
+- The list then shows what is left, until you press Enter.
+- Covers imported this way are kept by later runs, `--force` included. `--no-ask-covers` turns the question off.
+
+## Importing a folder of covers
 
 For sites this tool can't download from, or games GameTDB doesn't have, save the pictures into a folder and run:
 
@@ -210,7 +230,7 @@ For sites this tool can't download from, or games GameTDB doesn't have, save the
 - **Names**: a picture is matched by its file name: the game's title (`Mario Tennis Fever.jpg`, `nsw_mario_tennis_fever_us.jpg`), its title ID (`0400d4201c6ea000.jpg`) or its GameTDB code. Titles are compared as described above, and each match is listed as it is made.
 - **Shapes**: a landscape picture is a whole case wrap (back, spine, front) and is resized to 1294×1000; the front is cut from it. A portrait one is a front cover, 615×1000; if the game has no case wrap from anywhere, one is made around it. Other shapes, such as squares, are left out.
 - JPEG, PNG and WebP are read, in the folder and the folders in it. Of several pictures for the same game, the largest is used. Your files are not changed.
-- An imported picture replaces the one the game has, without `--force`, and later runs keep it. An imported front leaves an existing case wrap as it is. A later `--force` run downloads covers again, so pass `--import-covers` then too.
+- An imported picture replaces the one the game has, without `--force`, and later runs keep it. An imported front leaves a real case wrap as it is; a made-up one is made again around it. A later `--force` run keeps imported covers. To be rid of one, delete it from `covers/`.
 - Pictures that weren't used are listed at the end with the reason.
 
 ## GameTDB metadata
@@ -366,6 +386,7 @@ src/nx2flow_posters/
   gametdb.py    GameTDB download/cache, XML parsing, matching, names file, regions
   eshop.py      eShop title list: names and pictures by title id, no key
   steam.py      Steam covers and wide pictures, no key
+  byhand.py     asking for covers the user downloads by hand
   importer.py   matching the user's own cover pictures to games
   sgdb.py       SteamGridDB client (optional key)
   images.py     Pillow conversions (wrap composition, icons, fronts, backgrounds, folder PNGs)

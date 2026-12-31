@@ -540,7 +540,7 @@ def test_interactive_steamgriddb_search_for_unlisted_folder_game(tmp_path: Path)
     http = FakeHttp(routes)
     reporter = Reporter(quiet=True)
     report = run(
-        _options(root, cache, jobs=1, interactive=True, sgdb_key="KEY", backgrounds=1),
+        _options(root, cache, jobs=1, interactive=True, ask_covers=False, sgdb_key="KEY", backgrounds=1),
         http=http,
         reporter=reporter,
         input_fn=input_fn,

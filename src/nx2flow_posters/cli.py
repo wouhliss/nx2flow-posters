@@ -75,6 +75,9 @@ def build_parser() -> argparse.ArgumentParser:
     run = parser.add_argument_group("running")
     run.add_argument("--interactive", action=argparse.BooleanOptionalAction, default=True,
                      help="when no list can name a game, ask for a name to search GameTDB/SteamGridDB (default: on in a terminal)")
+    run.add_argument("--ask-covers", action=argparse.BooleanOptionalAction, default=True,
+                     help="list the games without a real cover, with where to download it by hand, and ask for the folder "
+                          "you saved them in (default: on in a terminal)")
     run.add_argument("--jobs", type=int, default=4, metavar="N", help="parallel games to process (default: 4)")
     run.add_argument("--quiet", "-q", action="store_true", help="suppress progress output (errors and the summary are still shown)")
     run.add_argument("--verbose", "-v", action="store_true", help="show extra detail (paths, matches, SGDB notes)")
@@ -209,6 +212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         quiet=args.quiet,
         verbose=args.verbose,
         import_covers=import_covers,
+        ask_covers=args.ask_covers,
     )
 
     try:
@@ -238,7 +242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"Done: {report.games_found} game entr{'y' if report.games_found == 1 else 'ies'} "
         f"({report.targets} title group{'s' if report.targets != 1 else ''}), "
         f"{report.matched} matched on GameTDB{sgdb_part}{eshop_part}, {len(unmatched)} unmatched.",
-        f"Artwork: {report.art_downloaded} downloaded, " + (f"{report.art_imported} imported, " if import_covers else "")
+        f"Artwork: {report.art_downloaded} downloaded, " + (f"{report.art_imported} imported, " if report.art_imported else "")
         + f"{report.art_kept} already present, {report.art_failed} failed.",
     ]
     if "metadata" not in skip:
