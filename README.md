@@ -5,6 +5,7 @@ An offline artwork and metadata preparation tool for [nx2-flow](https://github.c
 It runs on **Windows, Linux and macOS** with Python 3.10+ and [Pillow](https://python-pillow.org/). No other Python packages are needed.
 
 - **No API key needed**, and **Switch 2 titles are covered**: see [Sources](#sources).
+- **GameCube and Wii games** too: see [GameCube and Wii](#gamecube-and-wii).
 - **Posters / covers**: whole case wraps (`covers/full/`) and flat fronts (`covers/`). GameTDB's scans first; otherwise made from Steam's portrait cover or the eShop's square one.
 - **Icons / tiles** in `cache/<title id>.jpg`, square 256×256 as nx2-flow requires. Uses a game folder's own icon or a NUP's embedded icon first; otherwise the eShop icon, a SteamGridDB square/icon, or a clean square crop of the cover.
 - **Backgrounds** from the eShop (store banner, screenshots) or Steam: `backgrounds/<title id>/`, resized for the menu.
@@ -24,7 +25,7 @@ Each picture is taken from the first source that has it. A source that is down o
 | Source | Key | Used for |
 |---|---|---|
 | The game's own files | no | name, icon |
-| [GameTDB](https://www.gametdb.com/) | no | real case wraps and fronts, metadata (Switch only: it has no Switch 2 list) |
+| [GameTDB](https://www.gametdb.com/) | no | real case wraps and fronts, metadata, for Switch, GameCube and Wii (it has no Switch 2 list) |
 | [SteamGridDB](https://www.steamgriddb.com/) | **optional** | covers, icons, logos, backgrounds, only when you give a key |
 | [Steam](https://store.steampowered.com/) | no | portrait covers and wide pictures for games also sold on PC (exact name only) |
 | Nintendo eShop, through [titledb](https://github.com/blawar/titledb) | no | **names by title ID**, icons, banners, screenshots, for Switch **and Switch 2** |
@@ -151,7 +152,22 @@ The scanner follows nx2-flow's own discovery rules (`menu/source/library.cpp`, `
 - Nested folders up to three levels below the games folder (as nx2-flow does). Hidden folders and asset folders (`covers`, `cache`, `styles`, `backgrounds`, `folders`, `metadata`, …) are skipped.
 - NSP updates (ID ending `800`) and DLC that belong to a base game in the same folder are folded into it so they don't produce stray entries.
 
-Homebrew `.nro` programs and plugin-provided emulator games (3DS, Wii, GameCube via `/nx2-flow/plugins/*.ini`) are not scanned. Only Switch / Switch 2 games in the forms above are handled.
+GameCube and Wii games are found through the menu's plugins: see [GameCube and Wii](#gamecube-and-wii). Homebrew `.nro` programs and other plugins' games (3DS, DS...) are not scanned.
+
+## GameCube and Wii
+
+nx2-flow lists GameCube and Wii games through its Dolphin plugin (`docs/plugins/dolphin.ini` in nx2-flow, to be put in `/nx2-flow/plugins/`). The same command does their covers too, nothing more to type:
+
+```bat
+nx2posters.cmd "E:\nx2-flow\games"
+```
+
+- **Where**: the folders the plugin on the card names (every plugin with `read = disc`), and those in dolphin-nx's own settings. When the plugin isn't on the card yet: `/games/wii`, `/games/gamecube` and `/wbfs`. Disc images in the games folder are found as well. You can also give such a folder itself (`E:\games\wii`).
+- **Which game**: by the code in the disc's header (`RMCP01`), in ISO, GCM, WBFS, CISO, RVZ, WIA, GCZ, TGC and WAD files, whatever they are called. For a file that doesn't tell, a code in its name or its folder's (`[RMCP01]`), then its name, with its region (`(Europe)`) if it is there. `.dol` and `.elf` programs are left out.
+- **Covers** are filed under that code, where the menu looks: `covers/full/<code>.jpg` and `covers/<code>.jpg`. When the menu can't read the code itself (GCZ, TGC, WAD), a line `plugin/dolphin/<file>=<code>` is added to `covers/ids.txt`. A line that is there already decides which cover a game gets.
+- **Fallbacks**, in order: GameTDB's large wrap, its smaller one, the same game's in another region, SteamGridDB (with a key), GameTDB's small front made into a case, then [the covers you download by hand](#covers-you-download-by-hand). Steam and the eShop aren't asked: under the same name they have remakes and ports.
+- **Region**: a European disc gets the English cover, as in the menu. `--region FR` gives the French one where there is one.
+- **Icons** aren't made: the menu shows the disc's own banner. **Backgrounds** need a SteamGridDB key.
 
 ## GameTDB matching and metadata
 
@@ -262,14 +278,14 @@ metadata/
 menu.cfg                          only edited with --offline-menu-cfg
 ```
 
-Image shapes follow nx2-flow's companion app: wraps are 1294×1000 (front 615 + spine 64 + back 615), fronts 615×1000, icons 256×256 square JPEG, backgrounds at most 1920 px wide, folder pictures 256×256 PNG.
+Image shapes follow nx2-flow's companion app: wraps are 1294×1000 (front 615 + spine 64 + back 615), fronts 615×1000 (GameCube and Wii: as GameTDB has them, 1024×680 wraps, or 1506×1000 when made here), icons 256×256 square JPEG, backgrounds at most 1920 px wide, folder pictures 256×256 PNG.
 
 ### `metadata/index.json` (schema 1)
 
 ```json
 {
   "schema": 1,
-  "generated_by": "nx2flow-posters 1.1.0",
+  "generated_by": "nx2flow-posters 1.2.0",
   "generated_at": "2026-12-28T20:00:00Z",
   "gametdb_version": "20261228224314",
   "game_count": 2,
@@ -350,13 +366,13 @@ For unpacked game folders only, this fills missing `title` and `publisher` (and 
 
 ## Limitations
 
-- Only the **Switch** GameTDB list (`switchtdb.zip`) is used; GameTDB has none for Switch 2, whose titles come from the eShop list. 3DS, Wii, GameCube, DS and other plugin sites are not downloaded.
+- GameTDB's **Switch** list and its **Wii** one (with the GameCube's) are used; it has none for Switch 2, whose titles come from the eShop list. 3DS, DS and other plugin sites are not downloaded.
 - XCI files contain no plaintext title ID; provide `[0100…]` in the filename or let nx2-flow's `cache/<hash>.xcigames` cache identify them. Without either, only a name-based SteamGridDB background could be filed (under the file's name).
 - Heavily shortened or edited titles (`BOTW`, `Skyrim` for `The Elder Scrolls V: Skyrim`) are suggested at most, not matched automatically, unless the title ID tells the game; use the interactive search, `--assign` or `ids.txt`.
 - A game absent from GameTDB (for example Pokémon Pokopia in the current list) cannot get GameTDB metadata or a GameTDB code; it gets the eShop's name, publisher, date, genres and pictures instead. You can import a cover, or add a `code:XXXXX` if one becomes available.
 - A generic square crop of the front cover is used as an icon only when no real icon is available (no folder/NUP icon, no SteamGridDB square/icon). It is valid for the menu, not always as pretty as the real icon.
 - `--update-info-txt` and the metadata JSON do not make nx2-flow display synopses/genres: those are stored for other tools; nx2-flow's own views show title, publisher, version, art and backgrounds.
-- Homebrew and plugin games are out of scope.
+- Homebrew, and plugin games other than GameCube and Wii, are out of scope.
 
 ## Development and tests
 
@@ -382,6 +398,7 @@ src/nx2flow_posters/
   cli.py        argument parsing and summary
   nx2flow.py    card layout detection, key=value settings, safe names, atomic writes
   scanner.py    NUP/NSP/XCI/folder scanning and header/NACP/NPDM parsing
+  discs.py      GameCube and Wii games: the menu's plugins and disc headers
   names.py      cleaning file/release names, comparing titles
   gametdb.py    GameTDB download/cache, XML parsing, matching, names file, regions
   eshop.py      eShop title list: names and pictures by title id, no key

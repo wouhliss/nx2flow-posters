@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterable, Iterator
 
 from . import APP_NAME, __version__
 from .byhand import ask_for_covers
+from .discs import codes_in_names, disc_folders, installed_plugins, scan_discs
 from .eshop import EshopCatalog, EshopGame
 from .gametdb import (
     GameTDB,
@@ -26,6 +27,9 @@ from .gametdb import (
 )
 from .http import HttpClient, NetworkError
 from .images import (
+    DISC_CASE,
+    SWITCH_CASE,
+    CaseShape,
     ImageProblem,
     compose_wrap,
     ensure_compatible_image,
@@ -47,6 +51,7 @@ from .nx2flow import (
     folder_icon_name,
     parse_settings,
     read_settings,
+    safe_name,
     settings_text,
     update_cfg_lines,
     window_safe_filename,
@@ -148,9 +153,21 @@ class Target:
     display_title: str = ""  # Title chosen in search, or saved from SteamGridDB
     eshop: EshopGame | None = None  # Found by title id (or exact name) in the eShop list
 
+    console: str = ""  # "GameCube" or "Wii": filed under its disc's code, not a title id
+    background_name: str = ""  # What its background's folder is called, when not art_id
+
     @property
     def has_id(self) -> bool:
         return bool(_ID_RE.match(self.title_id))
+
+    @property
+    def case(self) -> CaseShape:
+        return DISC_CASE if self.console else SWITCH_CASE
+
+    def set_code(self, code: str, method: str) -> None:
+        self.code, self.match_method, self.persist_code = code, method, self.has_id
+        if self.console:
+            self.art_id = code
 
 
 def _display_title(target: Target) -> str:
@@ -429,6 +446,77 @@ def _build_targets(
     return targets, id_updates, key_for_id
 
 
+_REGION_IN_NAME_RE = re.compile(r"\((?:[^()]*,\s*)?(USA|US|Europe|EUR?|PAL|Japan|JPN?|Korea|France|Germany|Spain|Italy)\b[^()]*\)", re.IGNORECASE)
+_REGION_LETTERS = {"u": "E", "e": "P", "p": "P", "j": "J", "k": "K", "f": "F", "g": "D", "s": "S", "i": "I"}
+
+
+def _disc_region(game: Game) -> str:
+    """The letter a disc's code has for the region its file's name tells, or ''."""
+    match = _REGION_IN_NAME_RE.search(game.host_path.name)
+    return _REGION_LETTERS[match.group(1)[0].lower()] if match else ""
+
+
+def _build_disc_targets(games: list[Game], existing_ids: dict[str, str], options: Options, db: GameTDB, first: int) -> list[Target]:
+    """GameCube and Wii games by the code of their disc. Two discs of one game have the same."""
+    assigned = [
+        (set(match_keys(key)), code.strip().upper())
+        for key, code in options.assign.items() if _SAFE_CODE_RE.match(code.strip())
+    ]
+    targets: dict[str, Target] = {}
+    for number, game in enumerate(games):
+        names = [name for name in (game.own_title, game.file_title) if name]
+        keys = {key for name in (*names, game.disc_code) for key in match_keys(name)}
+        kept = next((existing_ids[key.lower()] for key in game.ids_keys if key.lower() in existing_ids), "")
+        code = next((code for wanted, code in assigned if wanted & keys), "")
+        method = "assigned" if code else ""
+        if not code and kept:
+            code, method = kept, "ids.txt"
+        if not code and game.disc_code:
+            code, method = game.disc_code, "disc"
+        if not code:
+            code = next((code for code in codes_in_names(game.host_path) if db.get(code)), "")
+            method = "file-name" if code else ""
+        if not code:
+            found = db.match_disc(names, game.console, _disc_region(game))
+            if found is not None:
+                code, method = found.code, "gametdb-name" if found.exact else "gametdb-close"
+
+        key = code or f"nocode:{number}"
+        if key in targets:
+            targets[key].games.append(game)
+            continue
+        listed = db.get(code) if code else None
+        target = Target(
+            index=first + len(targets),
+            key=f"disc:{key}",
+            title_id="",
+            art_id=code or window_safe_filename(game.title),
+            title=game.title,
+            titles=list(dict.fromkeys(([listed.title] if listed else []) + names)),
+            games=[game],
+            primary=game,
+            display_title=listed.title if listed else "",
+            console=game.console,
+            background_name=safe_name(game.menu_title),
+        )
+        if code:
+            target.set_code(code, method)
+        targets[key] = target
+    return list(targets.values())
+
+
+def _disc_id_lines(targets: list[Target], ids: dict[str, str]) -> dict[str, str]:
+    """Lines covers/ids.txt needs: for discs whose code the menu can't read itself, or reads another."""
+    lines: dict[str, str] = {}
+    for target in targets:
+        for game in target.games if target.console and target.code else ():
+            for key in game.ids_keys:
+                menu_has = ids.get(key.lower()) or (game.disc_code if game.menu_reads_code else "")
+                if menu_has != target.code:
+                    lines[key] = target.code
+    return lines
+
+
 # ---------------------------------------------------------------------------
 # SteamGridDB runtime (shared fatal-error state)
 
@@ -477,6 +565,10 @@ class _Context:
     sgdb: SgdbRuntime
     steam: Steam | None = None
     sgdb_matches: dict[str, int] = field(default_factory=dict)
+    disc_db: GameTDB = field(default_factory=lambda: GameTDB([]))  # GameTDB's list of Wii and GameCube games
+
+    def tdb(self, target: Target) -> GameTDB:
+        return self.disc_db if target.console else self.db
 
     @property
     def data_dir(self) -> Path:
@@ -497,19 +589,38 @@ _TDB_KINDS: dict[str, dict[str, list[str]]] = {
 }
 
 
-def fetch_gametdb_art(ctx: _Context, code: str, kind: str) -> tuple[bytes | None, str]:
+# (the Wii's site has the GameCube's too, and two sizes of wraps, one of fronts)
+_TDB_DISC_KINDS: dict[str, dict[str, list[str]]] = {
+    "wrap": {"high": ["coverfullHQ", "coverfull"], "medium": ["coverfull"], "low": ["coverfull"]},
+    "front": {"high": ["cover"], "medium": ["cover"], "low": ["cover"]},
+}
+
+
+def fetch_disc_art(ctx: _Context, target: Target, kind: str) -> tuple[bytes | None, str]:
+    """GameTDB's picture for a disc's code, else for the same game's in another region."""
+    last_error = ""
+    for code in [target.code, *ctx.disc_db.other_regions(target.code)[:4]]:
+        data, error = fetch_gametdb_art(ctx, code, kind, site="wii")
+        if data is not None:
+            return data, ""
+        last_error = last_error or error
+    return None, last_error
+
+
+def fetch_gametdb_art(ctx: _Context, code: str, kind: str, *, site: str = "switch") -> tuple[bytes | None, str]:
     """Try GameTDB's art folders for a code. Returns (image bytes, error text)."""
     if not code or ctx.options.offline:
         return None, ""
-    quality = ctx.options.quality if ctx.options.quality in _TDB_KINDS[kind] else "high"
-    kinds = _TDB_KINDS[kind][quality]
+    folders = _TDB_DISC_KINDS if site == "wii" else _TDB_KINDS
+    quality = ctx.options.quality if ctx.options.quality in folders[kind] else "high"
+    kinds = folders[kind][quality]
     regions = regions_for(code, ctx.options.region)
-    extensions = ("jpg", "png")  # Switch and 3DS art is JPEG; try PNG too.
+    extensions = ("png",) if site == "wii" else ("jpg", "png")  # Switch and 3DS art is JPEG; try PNG too.
     last_error = ""
     for folder in kinds:
         for region in regions:
             for ext in extensions:
-                url = f"https://art.gametdb.com/switch/{folder}/{region}/{code}.{ext}"
+                url = f"https://art.gametdb.com/{site}/{folder}/{region}/{code}.{ext}"
                 try:
                     response = ctx.http.get(url, max_bytes=24 * 1024 * 1024)
                 except NetworkError as exc:
@@ -657,12 +768,12 @@ def _library_games(ctx: _Context, targets: list[Target]) -> list[LibraryGame]:
     """``targets`` as pictures are matched to them."""
     library: list[LibraryGame] = []
     for target in targets:
-        tdb = ctx.db.get(target.code) if target.code else None
+        tdb = ctx.tdb(target).get(target.code) if target.code else None
         names = [target.display_title, *target.titles]
         if tdb is not None:
             names += [tdb.title, *(locale.get("title", "") for locale in tdb.locales.values())]
         names = [name for name in dict.fromkeys(names) if name and not title_is_placeholder(name, target.title_id)]
-        library.append(LibraryGame(key=target.key, title_id=target.title_id, code=target.code, names=names))
+        library.append(LibraryGame(key=target.key, title_id=target.title_id, code=target.code, names=names, console=target.console))
     return library
 
 
@@ -674,7 +785,7 @@ def _plan_covers(ctx: _Context, targets: list[Target], folder: Path) -> ImportPl
     for target in targets:
         for kind, cover in plan.covers.get(target.key, {}).items():
             target.imported[kind] = cover.path
-            label = "case wrap" if kind == "wrap" else "front"
+            label = ("case wrap" if kind == "wrap" else "front") + (f", {target.console}" if target.console else "")
             check = "" if cover.exact else " (names differ, please check)"
             ctx.reporter.info(f"  {cover.path.name} -> {_display_title(target)}, {label}{check}")
     return plan
@@ -762,6 +873,13 @@ def _ask_for_covers(ctx: _Context, results: list[TargetResult], input_fn: Any, s
 def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
     opts = ctx.options
     art: dict[str, Any] = {}
+    if target.console and not target.code:
+        # (the menu looks for a disc's cover under its code alone)
+        for kind in ("wrap", "front", "icon", "backgrounds"):
+            art[kind] = {"status": "skipped", "error": "no GameTDB code", **({"files": []} if kind == "backgrounds" else {"file": None})}
+        result.art = art
+        return
+    case = target.case
     skip = opts.skip
     want_wrap = "wrap" not in skip
     want_front = "front" not in skip
@@ -774,13 +892,13 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
     wrap_dest = ctx.data_dir / "covers" / "full" / f"{target.art_id}.jpg"
     front_dest = ctx.data_dir / "covers" / f"{target.art_id}.jpg"
     icon_dest = ctx.data_dir / "cache" / f"{target.title_id}.jpg"
-    bg_dir = ctx.data_dir / "backgrounds" / target.art_id
+    bg_dir = ctx.data_dir / "backgrounds" / (target.background_name or target.art_id)
 
     # The user's own pictures come before all others, and replace what is there.
-    own_wrap = _import_picture(target, "wrap", make_wrap, result) if want_wrap or want_front else None
-    own_front = _import_picture(target, "front", make_front, result) if want_wrap or want_front else None
+    own_wrap = _import_picture(target, "wrap", lambda path: make_wrap(path, case), result) if want_wrap or want_front else None
+    own_front = _import_picture(target, "front", lambda path: make_front(path, case), result) if want_wrap or want_front else None
     if own_wrap is not None and own_front is None:
-        own_front = front_from_wrap(own_wrap)
+        own_front = front_from_wrap(own_wrap, case)
 
     # What the user downloaded by hand is kept even with --force: no source has it. A made-up wrap
     # gives way to one made around the user's own front.
@@ -808,25 +926,27 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
     if "icon" in skip:
         art["icon"] = {"status": "skipped", "file": None, "error": None}
     elif not target.has_id:
-        art["icon"] = {"status": "skipped", "file": None, "error": "no title id (icons live in cache/<title id>.jpg)"}
+        art["icon"] = {"status": "skipped", "file": None, "error": "the menu shows its disc's own banner" if target.console else "no title id (icons live in cache/<title id>.jpg)"}
     if "background" in skip:
         art["backgrounds"] = {"status": "skipped", "files": [], "error": None}
 
     tdb_wrap: bytes | None = None
     tdb_front: bytes | None = None
     if need_tdb_wrap and target.code:
-        tdb_wrap, error = fetch_gametdb_art(ctx, target.code, "wrap")
+        tdb_wrap, error = fetch_disc_art(ctx, target, "wrap") if target.console else fetch_gametdb_art(ctx, target.code, "wrap")
         if not tdb_wrap and error:
             result.errors.append(f"GameTDB wrap: {error}")
-    if need_tdb_front and target.code:
-        tdb_front, error = fetch_gametdb_art(ctx, target.code, "front")
+    # (a disc's own fronts are 160x224 there: one cut from its wrap is three times as large)
+    wrap_has_front = bool(target.console) and (tdb_wrap is not None or (existing_wrap is not None and wrap_source != "made"))
+    if need_tdb_front and target.code and not wrap_has_front:
+        tdb_front, error = fetch_disc_art(ctx, target, "front") if target.console else fetch_gametdb_art(ctx, target.code, "front")
         if not tdb_front and error:
             result.errors.append(f"GameTDB cover: {error}")
 
     # What, if anything, do we need SteamGridDB for?
     local_icon = _local_icon_bytes(target.games) if (want_icon and existing_icon is None) else None
     need_wrap_sgdb = need_tdb_wrap and tdb_wrap is None
-    need_front_sgdb = need_tdb_front and tdb_front is None
+    need_front_sgdb = need_tdb_front and tdb_front is None and not wrap_has_front
     need_sgdb_icon = want_icon and existing_icon is None and local_icon is None
     need_sgdb_bg = want_background and not existing_bg
     needed: set[str] = set()
@@ -881,19 +1001,22 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
 
     def load_steam() -> SteamArt | None:
         nonlocal steam_art, steam_tried
-        if not steam_tried and ctx.steam is not None and not opts.offline:
+        # (not for a disc: under its name Steam has a remake or a port, "Resident Evil 4" of 2023 for the GameCube's)
+        if not steam_tried and ctx.steam is not None and not opts.offline and not target.console:
             steam_tried = True
             steam_art = ctx.steam.find(target.titles)
         return steam_art
 
     if need_wrap_sgdb or need_front_sgdb:
         load_sgdb()
+        if cover_bytes is None and target.console:
+            cover_bytes = tdb_front  # (small, but this very game's)
         # No key, or nothing there: Steam's portrait cover, then a poster made of the eShop's square one.
         if cover_bytes is None and load_steam() is not None:
             cover_bytes, _ = fetch_picture(ctx, steam_art.covers)  # type: ignore[union-attr]
             if cover_bytes is not None:
                 try:
-                    cover_bytes = make_poster(cover_bytes)  # wider than a case: cropping it cuts logos
+                    cover_bytes = make_poster(cover_bytes, case)  # wider than a case: cropping it cuts logos
                 except ImageProblem as exc:
                     result.errors.append(f"Steam cover: {exc}")
                     cover_bytes = None
@@ -924,7 +1047,7 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
                 wrap_bytes = tdb_wrap
             elif cover_bytes is not None:
                 try:
-                    wrap_bytes = compose_wrap(cover_bytes, hero=hero_bytes, logo=logo_bytes, title=_display_title(target))
+                    wrap_bytes = compose_wrap(cover_bytes, hero=hero_bytes, logo=logo_bytes, title=_display_title(target), case=case)
                 except ImageProblem as exc:
                     result.errors.append(f"compose wrap: {exc}")
             if wrap_bytes is not None:
@@ -948,17 +1071,17 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
                 front_bytes = tdb_front
             elif cover_bytes is not None:
                 try:
-                    front_bytes = make_front(cover_bytes)
+                    front_bytes = make_front(cover_bytes, case)
                 except ImageProblem as exc:
                     result.errors.append(f"make front: {exc}")
             if front_bytes is None and wrap_bytes is not None:
                 try:
-                    front_bytes = front_from_wrap(wrap_bytes)
+                    front_bytes = front_from_wrap(wrap_bytes, case)
                 except ImageProblem:
                     front_bytes = None
             if front_bytes is None and existing_wrap is not None:
                 try:
-                    front_bytes = front_from_wrap(existing_wrap)
+                    front_bytes = front_from_wrap(existing_wrap, case)
                 except ImageProblem:
                     front_bytes = None
             if front_bytes is not None:
@@ -998,12 +1121,12 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
                 icon_source = str(existing_front)
             elif wrap_bytes is not None:
                 try:
-                    icon_source = front_from_wrap(wrap_bytes)
+                    icon_source = front_from_wrap(wrap_bytes, case)
                 except ImageProblem:
                     icon_source = None
             elif existing_wrap is not None:
                 try:
-                    icon_source = front_from_wrap(existing_wrap)
+                    icon_source = front_from_wrap(existing_wrap, case)
                 except ImageProblem:
                     icon_source = None
         if icon_source is not None:
@@ -1107,7 +1230,7 @@ def _process_target(ctx: _Context, target: Target) -> TargetResult:
     result = TargetResult(
         target=target,
         art={},
-        gametdb=ctx.db.get(target.code) if target.code else None,
+        gametdb=ctx.tdb(target).get(target.code) if target.code else None,
         sgdb_game_id=target.sgdb_game_id,
     )
     try:
@@ -1157,6 +1280,7 @@ def _full_record(result: TargetResult, generated_at: str) -> dict[str, Any]:
         "generated_at": generated_at,
         "key": target.art_id,
         "title_id": target.title_id or None,
+        "console": target.console or "Switch",
         "title": tdb.title if tdb is not None else (target.display_title or local["title"]),
         "local_title": local["title"],
         "publisher": local["publisher"] or (tdb.publisher if tdb else "") or (listed.publisher if listed else ""),
@@ -1206,6 +1330,7 @@ def _write_metadata(ctx: _Context, results: list[TargetResult]) -> int:
         summaries.append({
             "key": target.art_id,
             "title_id": target.title_id or None,
+            "console": record["console"],
             "title": record["title"],
             "publisher": record["publisher"],
             "developer": record["developer"],
@@ -1628,7 +1753,8 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
     for line in _source_lines(target):
         say(f"  {line}")
     pending: str | None = None
-    suggested = _suggestions(ctx.db, target)
+    db = ctx.tdb(target)
+    suggested = _suggestions(db, target)
     while True:
         if suggested:
             query = shown
@@ -1644,6 +1770,9 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
             say("  Skipped.")
             return
         lowered = "" if suggested else query.lower()
+        if target.console and lowered in ("s", "sgdb", "steamgriddb", "!"):
+            say("  A GameCube or Wii game needs a GameTDB code: the menu finds its cover by it.")
+            continue
         if lowered in ("s", "sgdb", "steamgriddb", "!"):
             if _interactive_sgdb(ctx, target, ask, say, default_name=target.title):
                 return
@@ -1653,10 +1782,8 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
             if not _SAFE_CODE_RE.match(code):
                 say("  That is not a GameTDB code (1-16 letters or digits).")
                 continue
-            target.code = code
-            target.match_method = "manual"
-            target.persist_code = target.has_id
-            found = ctx.db.get(code)
+            target.set_code(code, "manual")
+            found = db.get(code)
             if found is not None:
                 target.display_title = found.title
                 if found.title and found.title not in target.titles:
@@ -1666,11 +1793,13 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
                 say(f"  Note: [{code}] is not in the cached GameTDB list; artwork will still be requested under that code.")
             return
 
-        results = suggested or ctx.db.search(query, limit=10)
+        results = suggested or db.search(query, limit=10)
         suggested = []
         if not results:
             say(f'  No GameTDB entries match "{query}".')
-            if ctx.sgdb.check() is not None:
+            if target.console:
+                say("  Try another name, code:XXXXXX, or press Enter to skip.")
+            elif ctx.sgdb.check() is not None:
                 answer = ask(f'  Search SteamGridDB for "{query}" instead? [Y/n]: ')
                 if answer is None:
                     return
@@ -1704,9 +1833,7 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
             number = int(choice)
             if 1 <= number <= len(results):
                 picked = results[number - 1]
-                target.code = picked.code
-                target.match_method = "manual-search"
-                target.persist_code = target.has_id
+                target.set_code(picked.code, "manual-search")
                 target.display_title = picked.title
                 if picked.title and picked.title not in target.titles:
                     target.titles.append(picked.title)
@@ -1789,11 +1916,32 @@ def run(
         reporter.detail(f"wrote {covers_dir / 'gametdb-names.txt'}")
 
     games, scan_warnings = scan_games(layout)
-    report.games_found = len(games)
+    discs, disc_warnings = scan_discs(layout)
+    scan_warnings += disc_warnings
+    report.games_found = len(games) + len(discs)
+    disc_db = GameTDB([])
+    if discs:
+        reporter.info(f"GameCube and Wii: {', '.join(map(str, disc_folders(layout.card_root, data_dir))) or layout.games_dir}")
+        try:
+            disc_db = load_gametdb(
+                options.cache_dir,
+                http if not options.offline else None,
+                refresh=options.refresh_gametdb and not options.offline,
+                offline=options.offline,
+                log=reporter.info,
+                site="wii",
+            )
+        except GameTDBError as exc:
+            reporter.warn(f"{exc} Continuing with the codes of the discs alone.")
+        if layout.card_root is not None and not installed_plugins(layout.card_root, data_dir):
+            reporter.info(
+                "  The menu lists these games through its Dolphin plugin, which isn't on this card: "
+                f"put nx2-flow's docs/plugins/dolphin.ini in {data_dir / 'plugins'}."
+            )
     for warning in scan_warnings:
         reporter.warn(warning)
         report.warnings.append(warning)
-    if not games:
+    if not games and not discs:
         reporter.warn(f"no games found in {layout.games_dir}")
         # Still produce an empty metadata index so the output is consistent.
         _write_metadata(_Context(options, layout, db, http, reporter, SgdbRuntime(None, reporter)), [])
@@ -1805,14 +1953,15 @@ def run(
     sgdb_matches = _load_sgdb_matches(data_dir)
     sgdb_names = _load_sgdb_names(data_dir)
     targets, id_updates, _ = _build_targets(games, existing_ids, options, db, sgdb_matches, sgdb_names, eshop)
+    targets += _build_disc_targets(discs, existing_ids, options, disc_db, len(targets))
     report.targets = len(targets)
     matched = sum(1 for t in targets if t.code)
     report.matched = matched
     for target in targets:
-        found = db.get(target.code) if target.match_method == "gametdb-close" else None
+        found = (disc_db if target.console else db).get(target.code) if target.match_method == "gametdb-close" else None
         if found is not None:
             report.close.append(f'"{target.title}" = [{found.code}] {found.title}')
-    reporter.info(f"Found {len(games)} game entr{'y' if len(games) == 1 else 'ies'} in {len(targets)} title group{'s' if len(targets) != 1 else ''}; {matched} matched on GameTDB.")
+    reporter.info(f"Found {report.games_found} game entr{'y' if report.games_found == 1 else 'ies'} in {len(targets)} title group{'s' if len(targets) != 1 else ''}; {matched} matched on GameTDB.")
 
     sgdb_client: SteamGridDB | None = None
     if options.sgdb_key and not options.offline:
@@ -1822,7 +1971,7 @@ def run(
     elif not options.sgdb_key and any(k not in options.skip for k in ("wrap", "front", "icon", "background")) and not options.offline:
         reporter.detail("No SteamGridDB key: using GameTDB, the Nintendo eShop and Steam, which need none.")
 
-    ctx = _Context(options, layout, db, http, reporter, SgdbRuntime(sgdb_client, reporter), Steam(http), sgdb_matches)
+    ctx = _Context(options, layout, db, http, reporter, SgdbRuntime(sgdb_client, reporter), Steam(http), sgdb_matches, disc_db)
 
     for line in report.close:
         reporter.info(f"  Matched under another name: {line}")
@@ -1847,6 +1996,8 @@ def run(
     elif pending_search and not options.interactive:
         reporter.detail("No interactive search for unmatched games (run in a terminal or pass --interactive).")
     report.matched = sum(1 for t in targets if t.code)
+
+    id_updates.update(_disc_id_lines(targets, existing_ids))
 
     if options.import_covers is not None:
         # (after the search above: by then a game may have its real name)
@@ -1888,7 +2039,7 @@ def run(
                     result = TargetResult(target=target, art={}, errors=[f"unexpected error: {exc}"])
                 # Re-fetch the metadata object in case the worker skipped it.
                 if result.gametdb is None and target.code:
-                    result.gametdb = db.get(target.code)
+                    result.gametdb = ctx.tdb(target).get(target.code)
                 results.append(result)
                 log_result(result)
 
@@ -1926,7 +2077,7 @@ def run(
 
     for result in results:
         if not result.target.code and not result.sgdb_game_id and not result.target.eshop:
-            suggested = _suggestions(db, result.target, limit=3)
+            suggested = _suggestions(ctx.tdb(result.target), result.target, limit=3)
             if suggested:
                 report.suggestions[_display_title(result.target)] = suggested
 

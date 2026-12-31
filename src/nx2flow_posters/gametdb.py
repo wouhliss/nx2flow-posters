@@ -1,4 +1,4 @@
-"""GameTDB's public Switch database: names, metadata and offline name index."""
+"""GameTDB's public Switch and Wii (with GameCube) databases: names, metadata and offline name index."""
 
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ from .names import clean_title, loose_words, match_key, numbers, without_edition
 from .nx2flow import atomic_write_bytes, atomic_write_text, read_settings
 
 GAMETDB_URL = "https://www.gametdb.com/switchtdb.zip?LANG=EN"
+# (no LANG: with one, only the games in that language are listed)
+GAMETDB_WII_URL = "https://www.gametdb.com/wiitdb.zip"
 CACHE_MAX_AGE_DAYS = 7
 _LANG_SUFFIX_RE = re.compile(r"\s*\([A-Z]{2}(?:,\s*[A-Z]{2})*\)\s*$")
 _TRADEMARKS_RE = re.compile(r"[™®©℠]")
@@ -232,8 +234,13 @@ def _parse_xml(xml_bytes: bytes) -> list[TdbGame]:
     return games
 
 
+def _is_disc_code(code: str) -> bool:
+    """RMCE01 (a disc) or WALE (WiiWare); a Switch game's has five letters."""
+    return len(code) in (4, 6)
+
+
 def _code_rank(code: str) -> int:
-    last = code[-1] if code else " "
+    last = code[3] if _is_disc_code(code) else code[-1] if code else " "
     return {"A": 0, "E": 1, "P": 2}.get(last, 3)
 
 
@@ -263,7 +270,7 @@ class _SearchTitle:
 
 
 class GameTDB:
-    """Parsed GameTDB Switch list with lookup indexes."""
+    """A parsed GameTDB list with lookup indexes."""
 
     def __init__(self, games: list[TdbGame], *, version: str = "") -> None:
         self.games = games
@@ -285,6 +292,8 @@ class GameTDB:
 
         for game in games:
             self.by_code.setdefault(game.code.upper(), game)
+            if game.type == "CUSTOM":
+                continue  # (mods named like the game they change: known by their code alone)
             for name in self._names_of(game):
                 own_keys = match_keys(name, articles=False)
                 for key in match_keys(name):
@@ -306,6 +315,33 @@ class GameTDB:
 
     def get(self, code: str) -> TdbGame | None:
         return self.by_code.get(code.upper())
+
+    def other_regions(self, code: str) -> list[str]:
+        """The codes of a disc's game in other regions (RMCE01 for RMCP01): their first three letters are the same."""
+        code = code.upper()
+        if not _is_disc_code(code):
+            return []
+        same = [
+            game.code.upper() for game in self.games
+            if game.type != "CUSTOM" and len(game.code) == len(code) and game.code.upper().startswith(code[:3])
+        ]
+        return sorted((other for other in dict.fromkeys(same) if other != code), key=lambda other: (_code_rank(other), other))
+
+    def match_disc(self, titles: Iterable[str], console: str = "", region: str = "") -> TdbMatch | None:
+        """As ``match``, then of the games of that very name the one for this console and region ("E", "P", "J")."""
+        found = self.match(titles)
+        game = self.get(found.code) if found else None
+        if found is None or game is None:
+            return None
+        key = match_key(game.title)
+        same = [other for other in self.games if other.type != "CUSTOM" and match_key(other.title) == key] or [game]
+        best = min(same, key=lambda other: (
+            bool(console) and (other.type == "GameCube") != (console == "GameCube"),
+            other.type not in ("", "GameCube"),  # (a disc before a download)
+            bool(region) and other.code[3:4] != region,
+            _code_rank(other.code),
+        ))
+        return TdbMatch(code=best.code, exact=found.exact, query=found.query)
 
     def match_title(self, title: str) -> str:
         """Best GameTDB code for a game title, or '' when nothing matches surely."""
@@ -442,6 +478,8 @@ class GameTDB:
         if self._search_rows is None:
             rows: list[tuple[TdbGame, list[_SearchTitle]]] = []
             for game in self.games:
+                if game.type == "CUSTOM":
+                    continue
                 titles = [
                     _SearchTitle(match_key(name), words(name), loose_words(name))
                     for name in self._names_of(game)
@@ -518,8 +556,8 @@ def regions_for(code: str, preferred: str = "auto") -> list[str]:
     """GameTDB regions to try, in order (port of nx2-flow's RegionsFor)."""
     code = code.strip()
     preferred = preferred.strip()
-    if len(code) == 6:
-        # Wii / GameCube disc id: RMCE01. 4th letter is region.
+    if _is_disc_code(code):
+        # Wii / GameCube disc id: RMCE01 (WiiWare: WALE). 4th letter is region.
         out = {
             "J": ["JA", "US", "EN"],
             "K": ["KO", "US", "EN"],
@@ -557,8 +595,8 @@ def regions_for(code: str, preferred: str = "auto") -> list[str]:
     return out
 
 
-def cache_path_for(cache_dir: Path) -> Path:
-    return cache_dir / "gametdb" / "switchtdb.zip"
+def cache_path_for(cache_dir: Path, site: str = "switch") -> Path:
+    return cache_dir / "gametdb" / f"{site}tdb.zip"
 
 
 def _zip_age_seconds(path: Path) -> float:
@@ -593,12 +631,13 @@ def load_gametdb(
     offline: bool = False,
     max_age_days: int = CACHE_MAX_AGE_DAYS,
     log: Callable[[str], None] | None = None,
+    site: str = "switch",
 ) -> GameTDB:
-    """Load GameTDB, downloading ``switchtdb.zip`` only when needed.
+    """Load GameTDB's list of ``site`` ("switch", or "wii": GameCube too), downloading it only when needed.
 
     In offline mode the cached ZIP must already exist; no network call is made.
     """
-    zip_path = cache_path_for(cache_dir)
+    zip_path = cache_path_for(cache_dir, site)
     has_cache = zip_path.is_file()
     age = _zip_age_seconds(zip_path) if has_cache else float("inf")
     stale = refresh or not has_cache or age > max_age_days * 86400
@@ -608,9 +647,9 @@ def load_gametdb(
         if http is None:
             http = HttpClient()
         if log:
-            log("Downloading GameTDB's Switch game list...")
+            log(f"Downloading GameTDB's {'GameCube and Wii' if site == 'wii' else 'Switch'} game list...")
         try:
-            response = http.get(GAMETDB_URL)
+            response = http.get(GAMETDB_WII_URL if site == "wii" else GAMETDB_URL)
             if response.status == 304 and has_cache:
                 # Server said unchanged; just touch the cache by rewriting it.
                 atomic_write_bytes(zip_path, zip_path.read_bytes())

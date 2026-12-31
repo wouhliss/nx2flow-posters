@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nx2flow-posters"
-version = "1.1.0"
+version = "1.2.0"
 description = "Offline posters, images and metadata for nx2-flow game libraries"
 readme = "README.md"
 requires-python = ">=3.10"
