@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from nx2flow_posters.eshop import REGIONS, TITLEDB_URL, EshopCatalog, base_title_id, parse_titledb
+from nx2flow_posters.eshop import EUROPE_URL, REGIONS, TITLEDB_URL, EshopCatalog, base_title_id, parse_titledb
 from nx2flow_posters.http import NetworkError, Response
 from nx2flow_posters.pipeline import Reporter, run
 from nx2flow_posters.scanner import scan_games
@@ -188,3 +188,20 @@ def test_steam_stops_after_a_failed_connection(titles):
     http = FakeHttp(default=NetworkError("blocked"))
     steam = Steam(http)
     assert steam.find(titles) is None and steam.find(["C"]) is None and len(http.calls) == 1
+
+
+def test_nintendo_of_europe_answers_when_the_list_is_down(tmp_path: Path):
+    doc = {"title": "Resort", "application_id_s": RESORT, "publisher": "Nintendo", "date_from": "2026-10-22T00:00:00Z",
+           "image_url_sq_s": "https://www.nintendo.com/eu/media/images/1x1_image500w.jpg"}
+    url = EUROPE_URL.format(title_id=RESORT)
+    http = FakeHttp({url: json.dumps({"response": {"docs": [doc]}})}, default=NetworkError("down"))
+    game = EshopCatalog(tmp_path, http).get(RESORT)
+    assert (game.name, game.release_date, bool(game.icon)) == ("Resort", "2026-10-22", True)
+    assert EshopCatalog(tmp_path, None, offline=True).get(RESORT) == game  # kept for offline runs
+
+
+def test_nintendo_of_europe_is_asked_once_when_down(tmp_path: Path):
+    http = FakeHttp(default=NetworkError("down"))
+    catalog = EshopCatalog(tmp_path, http)
+    assert catalog.get(RESORT) is None and catalog.get("0100000000010000") is None
+    assert sum("nintendo-europe" in url for url, _ in http.calls) == 1

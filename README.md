@@ -27,6 +27,7 @@ Each picture is taken from the first source that has it. A source that is down o
 | [SteamGridDB](https://www.steamgriddb.com/) | **optional** | covers, icons, logos, backgrounds, only when you give a key |
 | [Steam](https://store.steampowered.com/) | no | portrait covers and wide pictures for games also sold on PC (exact name only) |
 | Nintendo eShop, through [titledb](https://github.com/blawar/titledb) | no | **names by title ID**, icons, banners, screenshots, for Switch **and Switch 2** |
+| Nintendo of Europe's game search | no | the same, for a title ID that list lacks or when it can't be had |
 | [nlib.cc](https://api.nlib.cc/) | no | mirror of the eShop icon and banner (Switch only) |
 
 The eShop has no portrait covers, so a Switch 2 exclusive gets a poster made of its whole square cover over a blurred copy of itself.

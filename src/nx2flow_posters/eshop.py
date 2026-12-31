@@ -4,6 +4,9 @@ The list is titledb's (github.com/blawar/titledb), which holds both Switch and
 Switch 2 titles. GameTDB has no Switch 2 list, so this is what names a Switch 2
 game whose own files carry no title, and what gives it pictures.
 
+Nintendo of Europe's own game search is asked for a title id that list lacks,
+or when the list can't be had.
+
 The download is large (about 28 MB compressed, 100 MB of JSON), so only the
 needed fields are kept, in a small compressed file in the cache folder.
 """
@@ -25,6 +28,11 @@ from .nx2flow import atomic_write_bytes
 
 TITLEDB_URL = "https://raw.githubusercontent.com/blawar/titledb/master/{region}.json"
 NLIB_URL = "https://api.nlib.cc/nx/{title_id}/{kind}"
+EUROPE_URL = (
+    "https://searching.nintendo-europe.com/en/select"
+    "?q=*&fq=type:GAME%20AND%20application_id_s:{title_id}&rows=1&wt=json"
+)
+_EUROPE = "europe"  # the file its answers are kept in
 # The first list names nearly everything; the others are only read for a title it lacks.
 REGIONS = ("US.en", "GB.en", "JP.ja")
 CACHE_MAX_AGE_DAYS = 7
@@ -32,7 +40,7 @@ _CACHE_SCHEMA = 1
 _MAX_JSON_BYTES = 400 * 1024 * 1024
 _MAX_SCREENSHOTS = 6
 _ID_RE = re.compile(r"^0[0-9a-f]{15}$")
-_PICTURE_RE = re.compile(r"^https://[a-z0-9.-]+\.nintendo\.net/[A-Za-z0-9/_.-]+$")
+_PICTURE_RE = re.compile(r"^https://(?:[a-z0-9.-]+\.nintendo\.net|www\.nintendo\.com)/[A-Za-z0-9/_.-]+$")
 _EDITION_RE = re.compile(r"\s*(?:[-\u2013\u2014:]\s*)?\(?Nintendo Switch\s*2 Edition.*$", re.I | re.S)
 _TRADEMARKS_RE = re.compile("[\u2122\u00ae\u00a9\u2120]")
 
@@ -141,6 +149,27 @@ def parse_titledb(listed: Any) -> list[EshopGame]:
     return [game for _, game in best.values()]
 
 
+def _europe_game(raw: Any, title_id: str) -> EshopGame | None:
+    try:
+        found = raw["response"]["docs"][0]
+        name = without_edition(_plain(found["title"]))
+        if not name or str(found["application_id_s"]).lower() != title_id:
+            return None
+    except (KeyError, IndexError, TypeError):
+        return None
+    genres = found.get("pretty_game_categories_txt")
+    return EshopGame(
+        id=title_id,
+        name=name,
+        publisher=_plain(found.get("publisher")),
+        icon=_picture(found.get("image_url_sq_s")),
+        banner=_picture(found.get("image_url_h16x9_s")),
+        release_date=str(found.get("date_from") or "")[:10],
+        genres=[g for g in genres if isinstance(g, str)] if isinstance(genres, list) else [],
+        description=str(found.get("excerpt") or "").strip(),
+    )
+
+
 class EshopCatalog:
     """Looks titles up by id (or exact name), reading further regions only when needed."""
 
@@ -160,6 +189,7 @@ class EshopCatalog:
         self.max_age = max_age_days * 86400
         self.log = log or (lambda text: None)
         self._regions: dict[str, dict[str, EshopGame]] = {}
+        self._europe_down = False
         self._by_name: dict[str, EshopGame] | None = None
 
     def __len__(self) -> int:
@@ -174,7 +204,27 @@ class EshopCatalog:
             game = self._region(region).get(wanted)
             if game is not None:
                 return game
-        return None
+        return self._ask_europe(wanted)
+
+    def _ask_europe(self, title_id: str) -> EshopGame | None:
+        """One title from Nintendo of Europe's search; what it told is kept for offline runs."""
+        path = self.cache_dir / f"{_EUROPE}.json.gz"
+        if _EUROPE not in self._regions:
+            self._regions[_EUROPE] = {game.id: game for game in self._read_cache(path)}
+        known = self._regions[_EUROPE]
+        if title_id in known or self.http is None or self._europe_down:
+            return known.get(title_id)
+        try:
+            raw = self.http.get_json(EUROPE_URL.format(title_id=title_id))
+        except NetworkError as exc:
+            self._europe_down = True  # not asked again for every game
+            self.log(f"Warning: could not ask Nintendo of Europe's game search ({exc})")
+            return None
+        game = _europe_game(raw, title_id)
+        if game is not None:
+            known[title_id] = game
+            self._write_cache(path, list(known.values()))
+        return game
 
     def match_title(self, titles: Iterable[str]) -> EshopGame | None:
         """The game with exactly one of these names (case, accents and punctuation aside)."""
@@ -214,12 +264,15 @@ class EshopCatalog:
             using = "using the cached copy" if cached else "continuing without it"
             self.log(f"Warning: could not get the eShop title list ({exc}); {using}")
             return cached
+        self._write_cache(path, games)
+        return games
+
+    def _write_cache(self, path: Path, games: list[EshopGame]) -> None:
         body = json.dumps({"schema": _CACHE_SCHEMA, "games": [asdict(g) for g in games]}, ensure_ascii=False)
         try:
             atomic_write_bytes(path, gzip.compress(body.encode("utf-8"), 6))
         except OSError as exc:
             self.log(f"Warning: could not save the eShop title list ({exc})")
-        return games
 
     def _download(self, region: str) -> list[EshopGame]:
         assert self.http is not None
