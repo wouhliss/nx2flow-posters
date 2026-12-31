@@ -178,8 +178,7 @@ def test_full_pipeline_game_tdb_only(tmp_path: Path):
     assert (data / "folders" / "Other_Unsafe_Name.png").is_file()
     assert report.folder_pictures_written == 2
 
-    # Network was only used for GameTDB art, never for SGDB (no key).
-    assert all("gametdb" in url for url, _ in http.calls)
+    # Without a key, SteamGridDB is never contacted.
     assert not any("steamgriddb" in url for url, _ in http.calls)
 
     # No leftover temporary .part files.

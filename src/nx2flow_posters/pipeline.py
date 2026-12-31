@@ -10,11 +10,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from . import APP_NAME, __version__
+from .eshop import EshopCatalog, EshopGame
 from .gametdb import (
     GameTDB,
+    GameTDBError,
     TdbGame,
     load_gametdb,
     match_keys,
@@ -31,6 +33,7 @@ from .images import (
     make_background,
     make_front,
     make_icon,
+    make_poster,
     make_square_png,
 )
 from .nx2flow import (
@@ -44,8 +47,9 @@ from .nx2flow import (
     update_cfg_lines,
     window_safe_filename,
 )
-from .scanner import Game, scan_games, title_is_placeholder
+from .scanner import Game, is_update_or_dlc_folder, scan_games, title_is_placeholder
 from .sgdb import SgdbError, SgdbImage, SteamGridDB
+from .steam import Steam, SteamArt
 
 ART_KINDS = ("wrap", "front", "icon", "background")
 SKIP_CHOICES = ("wrap", "front", "icon", "background", "metadata", "folder-pictures")
@@ -134,7 +138,8 @@ class Target:
     match_method: str = ""  # assigned, ids.txt, gametdb-name, manual-search, manual, sgdb-search, ""
     persist_code: bool = False
     sgdb_game_id: int | None = None
-    display_title: str = ""  # Title chosen in search / saved from SteamGridDB
+    display_title: str = ""  # Title chosen in search, saved from SteamGridDB, or told by the eShop list
+    eshop: EshopGame | None = None  # Found by title id (or exact name) in the eShop list
 
     @property
     def has_id(self) -> bool:
@@ -172,6 +177,7 @@ class RunReport:
     targets: int = 0
     matched: int = 0
     sgdb_matched: int = 0
+    eshop_matched: int = 0
     unmatched: list[str] = field(default_factory=list)
     art_downloaded: int = 0
     art_kept: int = 0
@@ -277,6 +283,7 @@ def _build_targets(
     db: GameTDB,
     sgdb_matches: dict[str, int] | None = None,
     sgdb_names: dict[str, str] | None = None,
+    eshop: EshopCatalog | None = None,
 ) -> tuple[list[Target], dict[str, str], dict[str, str]]:
     """Group games by title id, assign GameTDB codes. Returns targets and id-map updates."""
     id_assign: dict[str, str] = {}
@@ -311,6 +318,21 @@ def _build_targets(
             candidate = (candidate or "").strip()
             if candidate and candidate not in titles:
                 titles.append(candidate)
+
+        # What the title id says the game is. A folder called "65536" or "base" is then not a name to search by.
+        listed = eshop.get(title_id) if eshop is not None and title_id else None
+        named_itself = any(g.own_title for g in ordered)
+        if listed is not None:
+            placeholders = {g.title for g in ordered if title_is_placeholder(g.title, title_id)}
+            titles = [t for t in titles if t not in placeholders]
+            if named_itself:
+                titles.append(listed.name)
+            else:
+                titles.insert(0, listed.name)
+                title = listed.name
+            titles = list(dict.fromkeys(titles))
+        elif eshop is not None:
+            listed = eshop.match_title(titles)
 
         if title_id:
             art_id = title_id
@@ -378,6 +400,7 @@ def _build_targets(
             persist_code=persist,
             sgdb_game_id=known_sgdb,
             display_title=known_sgdb_name if known_sgdb else "",
+            eshop=listed,
         ))
 
     # Existing id lines as given (so working files with uppercase keys stay).
@@ -430,6 +453,7 @@ class _Context:
     http: HttpClient
     reporter: Reporter
     sgdb: SgdbRuntime
+    steam: Steam | None = None
     sgdb_matches: dict[str, int] = field(default_factory=dict)
 
     @property
@@ -473,6 +497,21 @@ def fetch_gametdb_art(ctx: _Context, code: str, kind: str) -> tuple[bytes | None
                 if response.status not in (403, 404, 410) and response.status >= 500:
                     last_error = f"GameTDB answered HTTP {response.status}"
     return None, last_error
+
+
+def fetch_picture(ctx: _Context, urls: Iterable[str]) -> tuple[bytes | None, str]:
+    """The first of these addresses that answers with a picture. Returns (bytes, address)."""
+    if ctx.options.offline:
+        return None, ""
+    for url in urls:
+        try:
+            response = ctx.http.get(url, max_bytes=32 * 1024 * 1024)
+        except NetworkError as exc:
+            ctx.reporter.detail(str(exc))
+            continue
+        if response.status == 200 and looks_like_image(response.body):
+            return response.body, url
+    return None, ""
 
 
 def _sgdb_bundle(ctx: _Context, target: Target, needed: set[str]) -> SgdbBundle:
@@ -573,7 +612,7 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
     want_wrap = "wrap" not in skip
     want_front = "front" not in skip
     want_icon = "icon" not in skip and target.has_id
-    want_background = "background" not in skip and opts.backgrounds > 0 and bool(opts.sgdb_key) and not opts.offline
+    want_background = "background" not in skip and opts.backgrounds > 0 and not opts.offline
 
     force = opts.force
     wrap_bases = _cover_bases(ctx.layout, target, full=True)
@@ -662,8 +701,45 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
             except SgdbError as exc:
                 _note_sgdb_error(ctx, exc)
 
+    eshop_icon: bytes | None = None
+    eshop_icon_tried = False
+
+    def load_eshop_icon() -> bytes | None:
+        nonlocal eshop_icon, eshop_icon_tried
+        if not eshop_icon_tried and target.eshop is not None:
+            eshop_icon_tried = True
+            eshop_icon, _ = fetch_picture(ctx, target.eshop.icon_urls())
+        return eshop_icon
+
+    steam_art: SteamArt | None = None
+    steam_tried = False
+
+    def load_steam() -> SteamArt | None:
+        nonlocal steam_art, steam_tried
+        if not steam_tried and ctx.steam is not None and not opts.offline:
+            steam_tried = True
+            steam_art = ctx.steam.find(target.titles)
+        return steam_art
+
     if need_wrap_sgdb or need_front_sgdb:
         load_sgdb()
+        # No key, or nothing there: Steam's portrait cover, then a poster made of the eShop's square one.
+        if cover_bytes is None and load_steam() is not None:
+            cover_bytes, _ = fetch_picture(ctx, steam_art.covers)  # type: ignore[union-attr]
+            if cover_bytes is not None and need_wrap_sgdb:
+                if logo_bytes is None:
+                    logo_bytes, _ = fetch_picture(ctx, steam_art.logos)  # type: ignore[union-attr]
+                if hero_bytes is None:
+                    hero_bytes, _ = fetch_picture(ctx, steam_art.heroes)  # type: ignore[union-attr]
+        if cover_bytes is None and load_eshop_icon() is not None:
+            try:
+                cover_bytes = make_poster(eshop_icon)  # type: ignore[arg-type]
+            except ImageProblem as exc:
+                result.errors.append(f"make poster: {exc}")
+        if cover_bytes is not None and need_wrap_sgdb and hero_bytes is None and target.eshop is not None:
+            # A screenshot, as on a real case: store banners can carry ribbons such as "Demo Available".
+            banner, *shots = [url for _, urls in target.eshop.backgrounds() for url in urls] or [""]
+            hero_bytes, _ = fetch_picture(ctx, [url for url in (*shots, banner) if url])
 
     # ---- Wrap -------------------------------------------------------------
     wrap_bytes: bytes | None = None
@@ -675,7 +751,7 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
                 wrap_bytes = tdb_wrap
             elif cover_bytes is not None:
                 try:
-                    wrap_bytes = compose_wrap(cover_bytes, hero=hero_bytes, logo=logo_bytes, title=target.title)
+                    wrap_bytes = compose_wrap(cover_bytes, hero=hero_bytes, logo=logo_bytes, title=_display_title(target))
                 except ImageProblem as exc:
                     result.errors.append(f"compose wrap: {exc}")
             if wrap_bytes is not None:
@@ -721,7 +797,8 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
 
     # ---- Icon -------------------------------------------------------------
     if want_icon and existing_icon is None and art.get("icon", {}).get("status") != "skipped":
-        icon_source: bytes | str | None = local_icon
+        # The game's own icon, else the eShop's (the same picture), else SteamGridDB's.
+        icon_source: bytes | str | None = local_icon or load_eshop_icon()
         if icon_source is None:
             src = bundle.square or bundle.icon
             if src is not None:
@@ -788,10 +865,32 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
                         if isinstance(exc, SgdbError):
                             _note_sgdb_error(ctx, exc)
                         continue
+
+            def keyless_pictures() -> Iterator[tuple[str, list[str]]]:
+                """(file name, addresses of that picture) from the sources that need no key."""
+                if target.eshop is not None:
+                    yield from target.eshop.backgrounds()
+                found = load_steam()
+                if found is not None:
+                    yield f"steam-{found.app_id}", found.heroes
+
+            if len(saved) < opts.backgrounds:
+                for stem, urls in keyless_pictures():
+                    raw_picture, _ = fetch_picture(ctx, urls)
+                    if raw_picture is None:
+                        continue
+                    dest = bg_dir / f"{stem}.jpg"
+                    try:
+                        atomic_write_bytes(dest, make_background(raw_picture))
+                        saved.append(dest)
+                    except (ImageProblem, OSError) as exc:
+                        last_error = str(exc)
+                    if len(saved) >= opts.backgrounds:
+                        break
             if saved:
                 if force and bg_dir.is_dir():
                     keep = {path.name for path in saved}
-                    for old in bg_dir.glob("sgdb-*"):
+                    for old in [p for kind in ("sgdb", "eshop", "steam") for p in bg_dir.glob(f"{kind}-*")]:
                         if old.is_file() and old.name not in keep:
                             try:
                                 old.unlink()
@@ -818,8 +917,6 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
             }
         elif opts.offline and "background" not in skip:
             art["backgrounds"] = {"status": "skipped", "files": [], "error": "offline mode"}
-        elif not opts.sgdb_key and "background" not in skip:
-            art["backgrounds"] = {"status": "skipped", "files": [], "error": "no SteamGridDB API key"}
         else:
             art["backgrounds"] = {"status": "skipped", "files": [], "error": None}
 
@@ -873,6 +970,7 @@ def _full_record(result: TargetResult, generated_at: str) -> dict[str, Any]:
     target = result.target
     local = _local_record(target)
     tdb = result.gametdb
+    listed = target.eshop
     return {
         "schema": 1,
         "generated_by": f"{APP_NAME} {__version__}",
@@ -881,15 +979,16 @@ def _full_record(result: TargetResult, generated_at: str) -> dict[str, Any]:
         "title_id": target.title_id or None,
         "title": tdb.title if tdb is not None else (target.display_title or local["title"]),
         "local_title": local["title"],
-        "publisher": local["publisher"] or (tdb.publisher if tdb else ""),
+        "publisher": local["publisher"] or (tdb.publisher if tdb else "") or (listed.publisher if listed else ""),
         "developer": tdb.developer if tdb else "",
         "version": local["version"],
-        "genres": tdb.genres if tdb else [],
-        "release_date": tdb.release_date if tdb else "",
+        "genres": tdb.genres if tdb else (listed.genres if listed else []),
+        "release_date": tdb.release_date if tdb else (listed.release_date if listed else ""),
         "gametdb_code": target.code or None,
         "gametdb_match": target.match_method or None,
         "sgdb_game_id": result.sgdb_game_id,
         "gametdb": tdb.metadata() if tdb is not None else None,
+        "eshop": listed.metadata() if listed is not None else None,
         "art": result.art,
         "sources": local["sources"],
         "errors": result.errors,
@@ -1023,8 +1122,11 @@ def _write_nsp_facts(ctx: _Context, results: list[TargetResult]) -> int:
     for result in results:
         target = result.target
         tdb = result.gametdb or (ctx.db.get(target.code) if target.code else None)
-        if tdb is None or not target.has_id:
+        listed = target.eshop
+        if (tdb is None and listed is None) or not target.has_id:
             continue
+        known_title = tdb.title if tdb is not None else listed.name  # type: ignore[union-attr]
+        known_publisher = tdb.publisher if tdb is not None else listed.publisher  # type: ignore[union-attr]
         for game in target.games:
             if game.form != "nsp" or not game.has_id:
                 continue
@@ -1034,10 +1136,10 @@ def _write_nsp_facts(ctx: _Context, results: list[TargetResult]) -> int:
                 # Keep what the console extracted (bits/aspace/real version);
                 # just fill fields that are empty.
                 wanted: dict[str, str] = {}
-                if tdb.title and not current.get("title"):
-                    wanted["title"] = tdb.title
-                if tdb.publisher and not current.get("publisher"):
-                    wanted["publisher"] = tdb.publisher
+                if known_title and not current.get("title"):
+                    wanted["title"] = known_title
+                if known_publisher and not current.get("publisher"):
+                    wanted["publisher"] = known_publisher
                 if wanted:
                     try:
                         if update_cfg_lines(facts_path, wanted):
@@ -1048,10 +1150,10 @@ def _write_nsp_facts(ctx: _Context, results: list[TargetResult]) -> int:
             facts: dict[str, str] = {}
             if game.size > 0:
                 facts["size"] = str(game.size)
-            if tdb.title:
-                facts["title"] = tdb.title
-            if tdb.publisher:
-                facts["publisher"] = tdb.publisher
+            if known_title:
+                facts["title"] = known_title
+            if known_publisher:
+                facts["publisher"] = known_publisher
             if not facts:
                 continue
             try:
@@ -1183,7 +1285,9 @@ def _status_summary(result: TargetResult) -> str:
             parts.append("background FAILED")
     if not parts:
         if not result.target.code:
-            return "matched on SteamGridDB, no changes" if result.sgdb_game_id else "no GameTDB match"
+            if result.sgdb_game_id:
+                return "matched on SteamGridDB, no changes"
+            return "matched on the eShop list, no changes" if result.target.eshop else "no match"
         return "no changes"
     return ", ".join(parts)
 
@@ -1469,15 +1573,28 @@ def run(
     ids_path = covers_dir / "ids.txt"
     existing_ids = {key.lower(): value.strip().upper() for key, value in read_settings(ids_path).items() if value.strip()}
 
-    db = load_gametdb(
+    eshop = EshopCatalog(
         options.cache_dir,
-        http if not options.offline else None,
-        refresh=options.refresh_gametdb and not options.offline,
+        http,
+        refresh=options.refresh_gametdb,
         offline=options.offline,
         log=reporter.info,
     )
+    try:
+        db = load_gametdb(
+            options.cache_dir,
+            http if not options.offline else None,
+            refresh=options.refresh_gametdb and not options.offline,
+            offline=options.offline,
+            log=reporter.info,
+        )
+    except GameTDBError as exc:
+        if not len(eshop):
+            raise
+        reporter.warn(f"{exc} Continuing with the eShop list alone.")
+        db = GameTDB([])
 
-    names_changed = write_names_file(db, covers_dir / "gametdb-names.txt")
+    names_changed = len(db) > 0 and write_names_file(db, covers_dir / "gametdb-names.txt")
     if names_changed:
         reporter.detail(f"wrote {covers_dir / 'gametdb-names.txt'}")
 
@@ -1495,7 +1612,7 @@ def run(
 
     sgdb_matches = _load_sgdb_matches(data_dir)
     sgdb_names = _load_sgdb_names(data_dir)
-    targets, id_updates, _ = _build_targets(games, existing_ids, options, db, sgdb_matches, sgdb_names)
+    targets, id_updates, _ = _build_targets(games, existing_ids, options, db, sgdb_matches, sgdb_names, eshop)
     report.targets = len(targets)
     matched = sum(1 for t in targets if t.code)
     report.matched = matched
@@ -1507,15 +1624,15 @@ def run(
     elif options.sgdb_key and options.offline:
         reporter.detail("Offline run: SteamGridDB is not contacted.")
     elif not options.sgdb_key and any(k not in options.skip for k in ("wrap", "front", "icon", "background")) and not options.offline:
-        reporter.detail("No SteamGridDB key: only GameTDB artwork is downloaded (no backgrounds or SGDB fallbacks).")
+        reporter.detail("No SteamGridDB key: using GameTDB, the Nintendo eShop and Steam, which need none.")
 
-    ctx = _Context(options, layout, db, http, reporter, SgdbRuntime(sgdb_client, reporter), sgdb_matches)
+    ctx = _Context(options, layout, db, http, reporter, SgdbRuntime(sgdb_client, reporter), Steam(http), sgdb_matches)
 
-    # ---- Interactive search for games that have no GameTDB code. ----
-    pending_search = [t for t in targets if not t.code and t.sgdb_game_id is None]
+    # ---- Interactive search, only for games that no list could name. ----
+    pending_search = [t for t in targets if not t.code and t.sgdb_game_id is None and t.eshop is None]
     if pending_search and options.interactive:
         reporter.info(
-            f"{len(pending_search)} game{' has' if len(pending_search) == 1 else 's have'} no GameTDB match; "
+            f"{len(pending_search)} game{' has' if len(pending_search) == 1 else 's have'} no match in any list; "
             "asking for a search name..."
         )
         for target in pending_search:
@@ -1592,7 +1709,11 @@ def run(
 
     report.matched = sum(1 for r in results if r.target.code)
     report.sgdb_matched = sum(1 for r in results if not r.target.code and r.sgdb_game_id)
-    report.unmatched = [_display_title(r.target) for r in results if not r.target.code and not r.sgdb_game_id]
+    report.eshop_matched = sum(1 for r in results if not r.target.code and not r.sgdb_game_id and r.target.eshop)
+    report.unmatched = [
+        _display_title(r.target) for r in results
+        if not r.target.code and not r.sgdb_game_id and not r.target.eshop
+    ]
 
     # ---- Write covers/ids.txt (manual keys preserved; new matches added). ----
     if id_updates:
@@ -1618,10 +1739,12 @@ def run(
     for result in results:
         target = result.target
         tdb = result.gametdb
-        fallback_title = (tdb.title if tdb is not None else "") or target.display_title
-        fallback_publisher = tdb.publisher if tdb is not None else ""
+        listed = target.eshop
+        fallback_title = (tdb.title if tdb is not None else "") or target.display_title or (listed.name if listed else "")
+        fallback_publisher = (tdb.publisher if tdb is not None else "") or (listed.publisher if listed else "")
         for game in target.games:
-            if game.form != "folder":
+            # An update's or DLC's own folder is not a game in the menu: its base is the one to name.
+            if game.form != "folder" or is_update_or_dlc_folder(game.host_path):
                 continue
             auto_fix = (
                 game.title_unknown

@@ -12,6 +12,7 @@ Shapes mirror nx2-flow and its companion app:
 from __future__ import annotations
 
 import io
+import unicodedata
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
@@ -138,6 +139,7 @@ def _font(size: int) -> Any:
 
 
 def _ascii(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text)  # "Pokémon" keeps its e
     return "".join(ch for ch in text if 0x20 <= ord(ch) <= 0x7E).strip()
 
 
@@ -250,6 +252,16 @@ def make_front(source: bytes | str) -> bytes:
     image = _open(source)
     face = flatten(cover_crop(_to_rgba(image), FRONT_WIDTH, FRONT_HEIGHT), (0, 0, 0))
     return _encode_jpeg(face, 90)
+
+
+def make_poster(square: bytes | str) -> bytes:
+    """A 615x1000 cover made of a square picture, all of it kept, over a blurred copy of itself."""
+    image = flatten(_to_rgba(_open(square)), (0, 0, 0))
+    small = cover_crop(image, FRONT_WIDTH // 4, FRONT_HEIGHT // 4).filter(ImageFilter.GaussianBlur(radius=8))
+    poster = ImageEnhance.Brightness(small.resize((FRONT_WIDTH, FRONT_HEIGHT), _RESAMPLE)).enhance(0.6)
+    face = fit_inside(image, FRONT_WIDTH, FRONT_HEIGHT)
+    poster.paste(face, ((FRONT_WIDTH - face.width) // 2, (FRONT_HEIGHT - face.height) // 2))
+    return _encode_jpeg(poster, 92)
 
 
 def front_from_wrap(source: bytes | str) -> bytes:

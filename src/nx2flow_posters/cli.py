@@ -19,8 +19,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nx2flow-posters",
         description=(
-            "Scan an nx2-flow games folder, download GameTDB covers/art and metadata "
-            "(and SteamGridDB backgrounds with an API key), and lay everything out on the "
+            "Scan an nx2-flow games folder, download covers, icons, backgrounds and metadata from "
+            "GameTDB, the Nintendo eShop and Steam (no key needed), and lay everything out on the "
             "SD card so nx2-flow's views look complete without the console going online."
         ),
         epilog=(
@@ -43,9 +43,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", metavar="DIR", help="nx2-flow data folder to write into (covers/, cache/, backgrounds/, metadata/)")
 
     art = parser.add_argument_group("artwork")
-    art.add_argument("--sgdb-key", metavar="KEY", help="SteamGridDB API key (else STEAMGRIDDB_API_KEY/SGDB_KEY, else menu.cfg's sgdb_key)")
-    art.add_argument("--backgrounds", type=int, default=1, metavar="N", help="SteamGridDB hero backgrounds per game (default: 1; 0 disables)")
-    art.add_argument("--no-backgrounds", action="store_true", help="do not download SteamGridDB backgrounds")
+    art.add_argument("--sgdb-key", metavar="KEY", help="optional SteamGridDB API key, to try its art too (else STEAMGRIDDB_API_KEY/SGDB_KEY, else menu.cfg's sgdb_key)")
+    art.add_argument("--backgrounds", type=int, default=1, metavar="N", help="backgrounds per game (default: 1; 0 disables)")
+    art.add_argument("--no-backgrounds", action="store_true", help="do not download backgrounds")
     art.add_argument("--quality", choices=("high", "medium", "low"), default="high", help="GameTDB picture size (default: high)")
     art.add_argument("--region", choices=REGIONS, default="auto", help="GameTDB region to try first (default: auto, by the code)")
     art.add_argument("--skip", action="append", default=[], metavar="KINDS",
@@ -59,9 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="tie a title id or game title to a GameTDB code (repeatable); ids are saved to covers/ids.txt")
     meta.add_argument("--rematch-ids", action="store_true",
                       help="let a fresh exact name match replace an existing covers/ids.txt mapping (manual --assign still wins)")
-    meta.add_argument("--refresh-gametdb", action="store_true", help="download GameTDB's game list again even if the cache is fresh")
-    meta.add_argument("--offline", action="store_true", help="make no network requests; use the cached GameTDB list only")
-    meta.add_argument("--cache-dir", metavar="DIR", help="where to keep GameTDB's cached list (default: per-user cache folder)")
+    meta.add_argument("--refresh-gametdb", action="store_true", help="download the GameTDB and eShop lists again even if the cache is fresh")
+    meta.add_argument("--offline", action="store_true", help="make no network requests; use the cached lists only")
+    meta.add_argument("--cache-dir", metavar="DIR", help="where to keep the cached game lists (default: per-user cache folder)")
     meta.add_argument("--update-info-txt", action="store_true",
                       help="fill missing title/publisher (and title_id) in unpacked game folders' info.txt from GameTDB")
     meta.add_argument("--nsp-facts", action=argparse.BooleanOptionalAction, default=True,
@@ -71,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = parser.add_argument_group("running")
     run.add_argument("--interactive", action=argparse.BooleanOptionalAction, default=True,
-                     help="when a game has no GameTDB match, ask for a name to search GameTDB/SteamGridDB (default: on in a terminal)")
+                     help="when no list can name a game, ask for a name to search GameTDB/SteamGridDB (default: on in a terminal)")
     run.add_argument("--jobs", type=int, default=4, metavar="N", help="parallel games to process (default: 4)")
     run.add_argument("--quiet", "-q", action="store_true", help="suppress progress output (errors and the summary are still shown)")
     run.add_argument("--verbose", "-v", action="store_true", help="show extra detail (paths, matches, SGDB notes)")
@@ -223,11 +223,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     unmatched = [title for title in report.unmatched if title]
     sgdb_part = f", {report.sgdb_matched} via SteamGridDB" if report.sgdb_matched else ""
+    eshop_part = f", {report.eshop_matched} via the Nintendo eShop list" if report.eshop_matched else ""
     lines = [
         "",
         f"Done: {report.games_found} game entr{'y' if report.games_found == 1 else 'ies'} "
         f"({report.targets} title group{'s' if report.targets != 1 else ''}), "
-        f"{report.matched} matched on GameTDB{sgdb_part}, {len(unmatched)} unmatched.",
+        f"{report.matched} matched on GameTDB{sgdb_part}{eshop_part}, {len(unmatched)} unmatched.",
         f"Artwork: {report.art_downloaded} downloaded, {report.art_kept} already present, {report.art_failed} failed.",
     ]
     if "metadata" not in skip:

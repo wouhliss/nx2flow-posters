@@ -509,19 +509,40 @@ class _Container:
     nameless: bool = False
 
 
+# Folders that say what is in them, not which game it is: Game/base, Game/updates/65536, Game/dlc.
+_STRUCTURE_NAMES = {"base", "update", "updates", "dlc", "dlcs"}
+_VERSION_SUFFIX_RE = re.compile(r"[ _]+v?\d+(?:\.\d+)+$|[ _]+v\d+$", re.I)
 _HEX_ID_TITLE_RE = re.compile(r"^\[?[0-9a-fA-F]{16}\]?$")
 
 
 def title_is_placeholder(title: str, title_id: str = "") -> bool:
-    """True for empty titles, bare numbers, or a raw title id used as a name."""
+    """True for empty titles, bare numbers, a raw title id, or a name like "base" or "updates"."""
     text = (title or "").strip()
     if not text:
         return True
     if title_id and text.lower() == title_id.lower():
         return True
-    if text.isdigit():
+    if text.isdigit() or text.lower() in _STRUCTURE_NAMES:
         return True
     return bool(_HEX_ID_TITLE_RE.match(text))
+
+
+def _enclosing_title(path: Path, games_dir: Path, title_id: str) -> str:
+    """The game's name from the folder around it: ``My Game_v1.1.0/updates/65536`` -> ``My Game``."""
+    for folder in path.parents:
+        if folder == games_dir or games_dir not in folder.parents:
+            break
+        name = plain_name(folder.name + ".x")
+        name = _VERSION_SUFFIX_RE.sub("", name).strip() or name
+        if not title_is_placeholder(name, title_id):
+            return name
+    return ""
+
+
+def is_update_or_dlc_folder(path: Path) -> bool:
+    """True for ``Game/updates/<number>`` and ``Game/dlc/<id>`` folders (and what is in them)."""
+    names = [path.name.lower(), path.parent.name.lower()]
+    return any(name in _STRUCTURE_NAMES and name != "base" for name in names)
 
 
 def _cached_game_metadata(layout: Layout, title_id: str) -> tuple[str, str, str]:
@@ -641,6 +662,10 @@ def _read_folder_game(path: Path, layout: Layout, card_path: str) -> Game:
     file_title = plain_name(path.name + ".x")
     if title_is_placeholder(file_title, title_id):
         file_title = path.name
+        enclosing = _enclosing_title(path, layout.games_dir, title_id)
+        if enclosing:
+            file_title = enclosing
+            info_title_placeholder = True  # a folder's word for it, not the game's own
     if not title_id:
         title_id = id_in_name(path.name)
     own_title = title
