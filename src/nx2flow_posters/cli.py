@@ -12,6 +12,7 @@ from . import APP_NAME, __version__
 from .nx2flow import LayoutError, default_cache_dir, resolve_layout
 
 REGIONS = ("auto", "US", "EN", "JA", "KO", "FR", "DE", "ES", "IT", "NL", "PT", "RU", "AU", "ZH")
+LANGUAGES = ("FR", "EN")
 SKIP_CHOICES = ("wrap", "front", "icon", "background", "metadata", "folder-pictures")
 
 
@@ -47,7 +48,10 @@ def build_parser() -> argparse.ArgumentParser:
     art.add_argument("--backgrounds", type=int, default=1, metavar="N", help="backgrounds per game (default: 1; 0 disables)")
     art.add_argument("--no-backgrounds", action="store_true", help="do not download backgrounds")
     art.add_argument("--quality", choices=("high", "medium", "low"), default="high", help="GameTDB picture size (default: high)")
-    art.add_argument("--region", choices=REGIONS, default="auto", help="GameTDB region to try first (default: auto, by the code)")
+    art.add_argument("--language", type=str.upper, choices=LANGUAGES, default="FR",
+                     help="language of covers, titles and descriptions; English where there is none (default: FR)")
+    art.add_argument("--region", choices=REGIONS, default="",
+                     help="GameTDB region whose covers are tried first, or auto: by the game's code (default: the language's)")
     art.add_argument("--skip", action="append", default=[], metavar="KINDS",
                      help="comma-separated things to skip: wrap,front,icon,background,metadata,folder-pictures")
     art.add_argument("--import-covers", metavar="DIR",
@@ -197,6 +201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         backgrounds=args.backgrounds,
         quality=args.quality,
         region=args.region,
+        language=args.language,
         skip=skip,
         force=args.force,
         refresh_gametdb=args.refresh_gametdb,

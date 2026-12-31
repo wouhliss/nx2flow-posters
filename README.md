@@ -5,6 +5,7 @@ An offline artwork and metadata preparation tool for [nx2-flow](https://github.c
 It runs on **Windows, Linux and macOS** with Python 3.10+ and [Pillow](https://python-pillow.org/). No other Python packages are needed.
 
 - **No API key needed**, and **Switch 2 titles are covered**: see [Sources](#sources).
+- **In French first**: covers, titles and descriptions, in English where there is no French one. See [Language](#language).
 - **GameCube and Wii games** too: see [GameCube and Wii](#gamecube-and-wii).
 - **Posters / covers**: whole case wraps (`covers/full/`) and flat fronts (`covers/`). GameTDB's scans first; otherwise made from Steam's portrait cover or the eShop's square one.
 - **Icons / tiles** in `cache/<title id>.jpg`, square 256×256 as nx2-flow requires. Uses a game folder's own icon or a NUP's embedded icon first; otherwise the eShop icon, a SteamGridDB square/icon, or a clean square crop of the cover.
@@ -34,7 +35,7 @@ Each picture is taken from the first source that has it. A source that is down o
 
 The eShop has no portrait covers, so a Switch 2 exclusive gets a poster made of its whole square cover over a blurred copy of itself.
 
-The eShop list is about 28 MB to download. It is cut down to about 8 MB, kept in the cache folder and refreshed after 7 days. The UK and Japanese lists are only downloaded when a title ID is missing from the US one.
+The eShop list is about 28 MB to download. It is cut down to about 8 MB (the French one, with its descriptions, about 17 MB), kept in the cache folder and refreshed after 7 days. The French list is read first; the US one is only downloaded when a game isn't in it or needs its English name, then the UK and Japanese ones for title IDs still missing.
 
 Pictures already on the card are kept. Use `--force` to replace them.
 
@@ -154,6 +155,18 @@ The scanner follows nx2-flow's own discovery rules (`menu/source/library.cpp`, `
 
 GameCube and Wii games are found through the menu's plugins: see [GameCube and Wii](#gamecube-and-wii). Homebrew `.nro` programs and other plugins' games (3DS, DS...) are not scanned.
 
+## Language
+
+French comes first everywhere; `--language EN` puts English first instead.
+
+- **Covers**: GameTDB's French ones, at any size, before others. It has few French Switch covers: the European box in English comes next, then the American one. An American GameCube or Wii disc gets the European game's French cover.
+- **Titles, descriptions, banners and screenshots**: the French eShop list, GameTDB's French texts, then the English ones. Steam's pictures are asked for in French too.
+- **Matching** still knows the English names, so files can be called either way.
+- `--region` chooses the covers alone: `--region auto` goes by each game's own code, as the menu does.
+- Covers already on the card are kept. To replace them with French ones, run once with `--force`; covers you imported yourself stay.
+
+The tool's own messages are in English. The menu names a game by the title in its files when there is one, whatever this tool finds.
+
 ## GameCube and Wii
 
 nx2-flow lists GameCube and Wii games through its Dolphin plugin (`docs/plugins/dolphin.ini` in nx2-flow, to be put in `/nx2-flow/plugins/`). The same command does their covers too, nothing more to type:
@@ -166,7 +179,7 @@ nx2posters.cmd "E:\nx2-flow\games"
 - **Which game**: by the code in the disc's header (`RMCP01`), in ISO, GCM, WBFS, CISO, RVZ, WIA, GCZ, TGC and WAD files, whatever they are called. For a file that doesn't tell, a code in its name or its folder's (`[RMCP01]`), then its name, with its region (`(Europe)`) if it is there. `.dol` and `.elf` programs are left out.
 - **Covers** are filed under that code, where the menu looks: `covers/full/<code>.jpg` and `covers/<code>.jpg`. When the menu can't read the code itself (GCZ, TGC, WAD), a line `plugin/dolphin/<file>=<code>` is added to `covers/ids.txt`. A line that is there already decides which cover a game gets.
 - **Fallbacks**, in order: GameTDB's large wrap, its smaller one, the same game's in another region, SteamGridDB (with a key), GameTDB's small front made into a case, then [the covers you download by hand](#covers-you-download-by-hand). Steam and the eShop aren't asked: under the same name they have remakes and ports.
-- **Region**: a European disc gets the English cover, as in the menu. `--region FR` gives the French one where there is one.
+- **Region**: French covers first, then by the disc's region: see [Language](#language).
 - **Icons** aren't made: the menu shows the disc's own banner. **Backgrounds** need a SteamGridDB key.
 
 ## GameTDB matching and metadata
@@ -285,7 +298,7 @@ Image shapes follow nx2-flow's companion app: wraps are 1294×1000 (front 615 + 
 ```json
 {
   "schema": 1,
-  "generated_by": "nx2flow-posters 1.2.0",
+  "generated_by": "nx2flow-posters 1.3.0",
   "generated_at": "2026-12-28T20:00:00Z",
   "gametdb_version": "20261228224314",
   "game_count": 2,
@@ -318,7 +331,8 @@ Each per-game file contains the local scan facts (`sources`, `local_title`, `ver
 - `--skip wrap,front,icon,background,metadata,folder-pictures` disables individual kinds (aliases: `covers`, `cover`, `wraps`, `backgrounds`).
 - `--backgrounds N` (default 1) sets how many backgrounds to save per game; `--no-backgrounds` disables that entirely.
 - `--quality high|medium|low` chooses which GameTDB picture sizes are tried first (`coverfullHQ` → `coverfullM` → `coverfull`; `coverHQ` → `coverM` → `cover`). High is the default and matches nx2-flow's Switch 2 default.
-- `--region auto|US|EN|JA|KO|FR|DE|ES|IT|NL|PT|RU|AU|ZH` tries a GameTDB region first. `auto` follows the code, as the menu does.
+- `--language FR|EN` (default FR): see [Language](#language).
+- `--region auto|US|EN|JA|KO|FR|DE|ES|IT|NL|PT|RU|AU|ZH` tries a GameTDB region first (default: the language's). `auto` follows the code, as the menu does.
 - `--interactive` / `--no-interactive` controls the name-search prompts for unmatched games. Interactive prompts are on by default when running in a terminal and skipped automatically when input is piped.
 - `--jobs N` processes N games in parallel (default 4).
 

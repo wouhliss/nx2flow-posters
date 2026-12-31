@@ -45,8 +45,12 @@ def ask_for_covers(
     say: Callable[[str], None],
     *,
     open_page: Callable[[str], object] = webbrowser.open,
+    searched_as: Callable[[str], str] = lambda title: title,
 ) -> None:
-    """List the games of ``missing`` and hand every path given to ``take``, until none is left or the user stops."""
+    """List the games of ``missing`` and hand every path given to ``take``, until none is left or the user stops.
+
+    ``searched_as``: what the site calls a game, in English.
+    """
     shown: list[str] = []
     opened = 0
     while True:
@@ -60,7 +64,7 @@ def ask_for_covers(
             say(f"{len(titles)} game{' has' if len(titles) == 1 else 's have'} no real case cover, only a made-up one or none:")
             for number, title in enumerate(titles, 1):
                 say(f"  {number:>2}. {title}")
-                say(f"      {search_address(title)}")
+                say(f"      {search_address(searched_as(title))}")
             say("  Download the covers you want in your browser, then give the folder they are in.")
         answer = ask("  Folder or file [Enter = finish, 'o' = open the pages in your browser, 'd' = your Downloads folder]: ")
         if answer is None or not answer.strip():
@@ -71,7 +75,7 @@ def ask_for_covers(
             opened = opened + len(pages) if opened < len(shown) else len(pages)
             try:
                 for title in pages:
-                    open_page(search_address(title))
+                    open_page(search_address(searched_as(title)))
             except (OSError, webbrowser.Error) as exc:
                 say(f"  The browser could not be opened ({exc}). Use the addresses above.")
                 continue
