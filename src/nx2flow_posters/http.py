@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import APP_NAME, __version__
+from .certificates import https_context
 
 DEFAULT_USER_AGENT = f"{APP_NAME}/{__version__} (offline art helper for nx2-flow)"
 DEFAULT_MAX_BYTES = 96 * 1024 * 1024  # Enough for cover scans and the GameTDB list.
@@ -64,6 +65,7 @@ class HttpClient:
         self.backoff = backoff
         self._sleep = sleep
         self.max_bytes = max_bytes
+        self._context = https_context()
 
     def _once(self, url: str, headers: dict[str, str] | None, max_bytes: int) -> Response:
         request_headers = {"User-Agent": self.user_agent, "Accept": "*/*"}
@@ -71,7 +73,7 @@ class HttpClient:
             request_headers.update(headers)
         req = urllib.request.Request(url, headers=request_headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as raw:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=self._context) as raw:
                 data = raw.read(max_bytes + 1)
                 if len(data) > max_bytes:
                     raise NetworkError(f"response from {url} is larger than {max_bytes} bytes")

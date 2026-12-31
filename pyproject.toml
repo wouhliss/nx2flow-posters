@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nx2flow-posters"
-version = "1.3.0"
+version = "1.3.1"
 description = "Offline posters, images and metadata for nx2-flow game libraries"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["Pillow>=10.0"]
+dependencies = ["Pillow>=10.0", "certifi"]
 license = { text = "MIT" }
 
 [project.scripts]

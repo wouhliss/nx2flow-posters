@@ -69,6 +69,18 @@ def base_title_id(title_id: str) -> str:
     return f"{base:016x}"
 
 
+def listed_ids(title_id: str) -> list[str]:
+    """The ids the store may list a game under, the likeliest first.
+
+    A Switch 2 Edition runs as 04...001 and is listed as the Switch game it is an edition of, 01...000 (the menu's ListedId).
+    """
+    base = base_title_id(title_id)
+    if not base:
+        return []
+    edition = base.startswith("04") and int(title_id.strip(), 16) & 0x7FF == 1
+    return [base, "01" + base[2:]] if edition else [base]
+
+
 @dataclass
 class EshopGame:
     id: str
@@ -204,19 +216,22 @@ class EshopCatalog:
 
     def get(self, title_id: str) -> EshopGame | None:
         """The game with this title id (or whose update/DLC it is)."""
-        wanted = base_title_id(title_id)
-        if not wanted:
-            return None
+        ids = listed_ids(title_id)
         for region in self.regions:
-            game = self._region(region).get(wanted)
+            for wanted in ids:
+                game = self._region(region).get(wanted)
+                if game is not None:
+                    return game
+        for wanted in ids:
+            game = self._ask_europe(wanted)
             if game is not None:
                 return game
-        return self._ask_europe(wanted)
+        return None
 
     def english_name(self, title_id: str) -> str:
         """The name other lists know a game by, when this one names it in another language."""
-        game = self._region(REGIONS[0]).get(base_title_id(title_id))
-        return game.name if game is not None else ""
+        listed = self._region(REGIONS[0])
+        return next((listed[wanted].name for wanted in listed_ids(title_id) if wanted in listed), "")
 
     def _ask_europe(self, title_id: str) -> EshopGame | None:
         """One title from Nintendo of Europe's search; what it told is kept for offline runs."""

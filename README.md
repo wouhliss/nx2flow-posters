@@ -2,7 +2,7 @@
 
 An offline artwork and metadata preparation tool for [nx2-flow](https://github.com/Olmectron/nx2-flow) game libraries. It scans a folder of games, works out which game each one is (by title ID, then by name), downloads posters, icons, backgrounds and metadata, and lays them out exactly where nx2-flow reads them — so the console's views look complete without the console itself ever going online.
 
-It runs on **Windows, Linux and macOS** with Python 3.10+ and [Pillow](https://python-pillow.org/). No other Python packages are needed.
+It runs on **Windows, Linux and macOS** with Python 3.10+ and [Pillow](https://python-pillow.org/). [certifi](https://pypi.org/project/certifi/) is used too when it is installed.
 
 - **No API key needed**, and **Switch 2 titles are covered**: see [Sources](#sources).
 - **In French first**: covers, titles and descriptions, in English where there is no French one. See [Language](#language).
@@ -83,7 +83,7 @@ Extended metadata from GameTDB (synopsis, genres, ratings, …) is not shown by 
 ### Linux / macOS
 
 ```bash
-python3 -m pip install -r requirements.txt      # Pillow only
+python3 -m pip install -r requirements.txt      # Pillow and certifi
 ./nx2posters /media/SD/nx2-flow/games
 ```
 
@@ -298,7 +298,7 @@ Image shapes follow nx2-flow's companion app: wraps are 1294×1000 (front 615 + 
 ```json
 {
   "schema": 1,
-  "generated_by": "nx2flow-posters 1.3.0",
+  "generated_by": "nx2flow-posters 1.3.1",
   "generated_at": "2026-12-28T20:00:00Z",
   "gametdb_version": "20261228224314",
   "game_count": 2,
@@ -372,6 +372,7 @@ For unpacked game folders only, this fills missing `title` and `publisher` (and 
 
 ## Windows notes
 
+- `CERTIFICATE_VERIFY_FAILED` for a site that opens in your browser: Python doesn't see every root certificate Windows trusts. Install the up-to-date list with `py -3 -m pip install --upgrade certifi`.
 - Use quotes around paths with spaces: `nx2posters.cmd "D:\Games\My Switch Games"`.
 - `nx2posters.cmd` uses `py -3` when available and falls back to `python`.
 - ANSI colour is not required; output is plain text, and stdout/stderr are switched to UTF-8 where supported.
@@ -422,6 +423,7 @@ src/nx2flow_posters/
   sgdb.py       SteamGridDB client (optional key)
   images.py     Pillow conversions (wrap composition, icons, fronts, backgrounds, folder PNGs)
   pipeline.py   orchestration: matching, downloads, ids.txt, nspfacts, metadata, folder pictures
+  certificates.py  the HTTPS roots Python may lack on Windows
   http.py       urllib-based GET client with retries and size limits
 ```
 
