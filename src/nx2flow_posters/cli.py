@@ -50,6 +50,9 @@ def build_parser() -> argparse.ArgumentParser:
     art.add_argument("--region", choices=REGIONS, default="auto", help="GameTDB region to try first (default: auto, by the code)")
     art.add_argument("--skip", action="append", default=[], metavar="KINDS",
                      help="comma-separated things to skip: wrap,front,icon,background,metadata,folder-pictures")
+    art.add_argument("--import-covers", metavar="DIR",
+                     help="use cover pictures you saved in this folder (case wraps or fronts), matched to your games by file name; "
+                          "they replace the covers those games have")
     art.add_argument("--force", action="store_true", help="overwrite artwork that already exists and refresh its metadata")
     art.add_argument("--folder-pictures", action=argparse.BooleanOptionalAction, default=True,
                      help="give folders in views.txt a square picture from their games' art (default: on)")
@@ -163,6 +166,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    import_covers = Path(args.import_covers).expanduser() if args.import_covers else None
+    if import_covers is not None and not import_covers.is_dir():
+        print(f"error: --import-covers folder does not exist: {import_covers}", file=sys.stderr)
+        return 2
+
     cache_dir = Path(args.cache_dir).expanduser() if args.cache_dir else default_cache_dir()
     key = "" if args.offline else _resolve_sgdb_key(args, layout.data_dir)
 
@@ -200,6 +208,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         jobs=args.jobs,
         quiet=args.quiet,
         verbose=args.verbose,
+        import_covers=import_covers,
     )
 
     try:
@@ -229,7 +238,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"Done: {report.games_found} game entr{'y' if report.games_found == 1 else 'ies'} "
         f"({report.targets} title group{'s' if report.targets != 1 else ''}), "
         f"{report.matched} matched on GameTDB{sgdb_part}{eshop_part}, {len(unmatched)} unmatched.",
-        f"Artwork: {report.art_downloaded} downloaded, {report.art_kept} already present, {report.art_failed} failed.",
+        f"Artwork: {report.art_downloaded} downloaded, " + (f"{report.art_imported} imported, " if import_covers else "")
+        + f"{report.art_kept} already present, {report.art_failed} failed.",
     ]
     if "metadata" not in skip:
         lines.append(f"Metadata: {report.metadata_written} game record(s) in {layout.data_dir / 'metadata' / 'index.json'}.")
@@ -242,9 +252,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if unmatched:
         shown = ", ".join(unmatched[:8]) + (f" and {len(unmatched) - 8} more" if len(unmatched) > 8 else "")
         lines.append(f"Unmatched: {shown}")
+        for title, games in report.suggestions.items():
+            lines.append(f'  "{title}" may be: ' + ", ".join(f"{game.title} [{game.code}]" for game in games))
         if not interactive:
             lines.append("  Run in a terminal (without --no-interactive) to search for unmatched games by name, or use --assign.")
         lines.append("  Fix a match with --assign \"Game Title=GAMETDB_CODE\" or add <title id>=<code> to covers/ids.txt.")
+    if report.close:
+        lines.append(f"Matched under a different name, please check: {len(report.close)}")
+        lines.extend(f"  {line}" for line in report.close)
+        lines.append("  Correct a wrong one with --assign \"Game Title=GAMETDB_CODE\" --force.")
+    if report.import_problems:
+        lines.append(f"Pictures not imported: {len(report.import_problems)}")
+        lines.extend(f"  {problem}" for problem in report.import_problems)
+        lines.append("  Name a picture after its game or its title id (0100....jpg) to have it matched.")
     if args.offline_menu_cfg:
         lines.append("menu.cfg set to offline-only cover lookups.")
     lines.append(f"Card data: {layout.data_dir}")
