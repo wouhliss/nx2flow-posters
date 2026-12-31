@@ -102,7 +102,7 @@ def _make_fixture(tmp_path: Path, *, views: bool = False) -> tuple[Path, Path, P
 
 
 def _options(root: Path, cache: Path, **kwargs) -> Options:
-    defaults = dict(layout=resolve_layout(root), cache_dir=cache, jobs=2, folder_pictures=True)
+    defaults = dict(layout=resolve_layout(root), cache_dir=cache, jobs=2, folder_pictures=True, language="EN")
     defaults.update(kwargs)
     return Options(**defaults)
 

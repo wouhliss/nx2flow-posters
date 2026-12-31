@@ -33,7 +33,7 @@ def _card(tmp_path: Path, rel: str, nup: bytes) -> Path:
 def _run(root: Path, tmp_path: Path, http: FakeHttp, **more):
     write_tdb_cache(tmp_path / "cache", [{"code": "AVPZA", "name": "140", "title": "140"},
                                          {"code": "REALG", "name": "Real Game", "title": "Real Game"}])
-    options = Options(layout=resolve_layout(root), cache_dir=tmp_path / "cache", interactive=False,
+    options = Options(layout=resolve_layout(root), cache_dir=tmp_path / "cache", interactive=False, language="EN",
                       skip={"wrap", "front", "icon", "background", "folder-pictures"}, jobs=1, **more)
     return run(options, http=http, reporter=Reporter(quiet=True))
 

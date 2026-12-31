@@ -116,7 +116,8 @@ class Options:
     sgdb_key: str = ""
     backgrounds: int = 1
     quality: str = "high"
-    region: str = "auto"
+    region: str = ""  # Covers of this GameTDB region first; "auto": by the code; "": the language's
+    language: str = "FR"  # Of covers, titles and descriptions, where there is one: "FR" or "EN"
     skip: set[str] = field(default_factory=set)
     force: bool = False
     refresh_gametdb: bool = False
@@ -133,6 +134,10 @@ class Options:
     verbose: bool = False
     import_covers: Path | None = None  # Folder of cover pictures saved by the user
     ask_covers: bool = True  # When interactive: ask for covers saved by hand, for games without a real one
+
+    @property
+    def art_region(self) -> str:
+        return self.region or ("auto" if self.language == "EN" else self.language)
 
 
 @dataclass
@@ -151,6 +156,8 @@ class Target:
     sgdb_game_id: int | None = None
     imported: dict[str, Path] = field(default_factory=dict)  # "wrap"/"front" -> the user's own picture
     display_title: str = ""  # Title chosen in search, or saved from SteamGridDB
+    local_title: str = ""  # Title in the language asked for, when a list has it; what is shown and written
+    english_title: str = ""  # Its English name, when that was looked up
     eshop: EshopGame | None = None  # Found by title id (or exact name) in the eShop list
 
     console: str = ""  # "GameCube" or "Wii": filed under its disc's code, not a title id
@@ -171,7 +178,7 @@ class Target:
 
 
 def _display_title(target: Target) -> str:
-    return target.display_title or target.title
+    return target.local_title or target.display_title or target.title
 
 
 def _source_lines(target: Target, *, full_path: bool = False) -> list[str]:
@@ -390,6 +397,20 @@ def _build_targets(
                 by_title = assigned_code
                 break
         found_match = None if assigned or by_title else db.match(lookups) or db.match(folder_titles)
+        if (
+            store_game is not None and eshop is not None and store_game.language not in ("", "EN") and len(db)
+            and not assigned and not by_title and not (existing and not options.rematch_ids)
+            and not (found_match and found_match.exact)
+        ):
+            # GameTDB, Steam and SteamGridDB list it by its English name.
+            english = eshop.english_name(title_id)
+            if english and english not in titles:
+                titles.append(english)
+                in_english = db.match([english])
+                if in_english is not None and (in_english.exact or found_match is None):
+                    found_match = in_english
+        else:
+            english = ""
         matched = found_match.code if found_match else ""
         exact = bool(found_match and found_match.exact)
 
@@ -425,6 +446,9 @@ def _build_targets(
             known_sgdb_name = (sgdb_names.get(art_id) or sgdb_names.get(art_id.lower()) or "").strip()
             if known_sgdb_name and known_sgdb_name not in titles:
                 titles.append(known_sgdb_name)
+        listed_title = tdb_game.title_in(options.language) if tdb_game is not None else ""
+        if options.language != "EN" and store_game is not None and store_game.language == options.language and method != "assigned":
+            listed_title = store_game.name  # (by title id: surer, and most GameTDB games have no French title)
         targets.append(Target(
             index=order,
             key=key,
@@ -439,6 +463,8 @@ def _build_targets(
             persist_code=persist,
             sgdb_game_id=known_sgdb,
             display_title=known_sgdb_name if known_sgdb else "",
+            english_title=english,
+            local_title=listed_title if options.language != "EN" and not known_sgdb_name else "",
             eshop=store_game,
         ))
 
@@ -496,6 +522,7 @@ def _build_disc_targets(games: list[Game], existing_ids: dict[str, str], options
             games=[game],
             primary=game,
             display_title=listed.title if listed else "",
+            local_title=listed.title_in(options.language) if listed else "",
             console=game.console,
             background_name=safe_name(game.menu_title),
         )
@@ -599,22 +626,36 @@ _TDB_DISC_KINDS: dict[str, dict[str, list[str]]] = {
 def fetch_disc_art(ctx: _Context, target: Target, kind: str) -> tuple[bytes | None, str]:
     """GameTDB's picture for a disc's code, else for the same game's in another region."""
     last_error = ""
-    for code in [target.code, *ctx.disc_db.other_regions(target.code)[:4]]:
-        data, error = fetch_gametdb_art(ctx, code, kind, site="wii")
+    codes = [target.code, *ctx.disc_db.other_regions(target.code)[:4]]
+    first = ctx.options.art_region
+    # The language asked for before all else: an American disc gets the French cover of the European one.
+    passes = [(code, [first]) for code in codes] if first != "auto" else []
+    passes += [(code, [region for region in regions_for(code) if region != first]) for code in codes]
+    for code, regions in passes:
+        data, error = fetch_gametdb_art(ctx, code, kind, site="wii", regions=regions)
         if data is not None:
             return data, ""
         last_error = last_error or error
     return None, last_error
 
 
-def fetch_gametdb_art(ctx: _Context, code: str, kind: str, *, site: str = "switch") -> tuple[bytes | None, str]:
+def fetch_gametdb_art(ctx: _Context, code: str, kind: str, *, site: str = "switch", regions: list[str] | None = None) -> tuple[bytes | None, str]:
     """Try GameTDB's art folders for a code. Returns (image bytes, error text)."""
     if not code or ctx.options.offline:
         return None, ""
     folders = _TDB_DISC_KINDS if site == "wii" else _TDB_KINDS
     quality = ctx.options.quality if ctx.options.quality in folders[kind] else "high"
     kinds = folders[kind][quality]
-    regions = regions_for(code, ctx.options.region)
+    if regions is None:
+        first = ctx.options.art_region
+        regions = regions_for(code, first)
+        if first != "auto":
+            # (in this language at any size, before a larger one in another)
+            data, error = fetch_gametdb_art(ctx, code, kind, site=site, regions=regions[:1])
+            if data is not None or error:
+                return data, error
+            # (then the European box, sold in France too, before the American one)
+            regions = sorted(regions[1:], key=lambda region: first == "FR" and region != "EN")
     extensions = ("png",) if site == "wii" else ("jpg", "png")  # Switch and 3DS art is JPEG; try PNG too.
     last_error = ""
     for folder in kinds:
@@ -769,7 +810,7 @@ def _library_games(ctx: _Context, targets: list[Target]) -> list[LibraryGame]:
     library: list[LibraryGame] = []
     for target in targets:
         tdb = ctx.tdb(target).get(target.code) if target.code else None
-        names = [target.display_title, *target.titles]
+        names = [target.local_title, target.display_title, *target.titles]
         if tdb is not None:
             names += [tdb.title, *(locale.get("title", "") for locale in tdb.locales.values())]
         names = [name for name in dict.fromkeys(names) if name and not title_is_placeholder(name, target.title_id)]
@@ -867,7 +908,12 @@ def _ask_for_covers(ctx: _Context, results: list[TargetResult], input_fn: Any, s
             use(waiting[int(answer) - 1], {kind: path})
 
     if lacking():
-        ask_for_covers(lambda: [_display_title(result.target) for result in lacking()], take, ask, say)
+        english = {
+            _display_title(result.target): result.gametdb.title if result.gametdb else result.target.english_title
+            for result in results
+        }
+        ask_for_covers(lambda: [_display_title(result.target) for result in lacking()], take, ask, say,
+                       searched_as=lambda title: english.get(title) or title)
 
 
 def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
@@ -1269,7 +1315,7 @@ def _local_record(target: Target) -> dict[str, Any]:
     }
 
 
-def _full_record(result: TargetResult, generated_at: str) -> dict[str, Any]:
+def _full_record(result: TargetResult, generated_at: str, language: str = "EN") -> dict[str, Any]:
     target = result.target
     local = _local_record(target)
     tdb = result.gametdb
@@ -1281,7 +1327,7 @@ def _full_record(result: TargetResult, generated_at: str) -> dict[str, Any]:
         "key": target.art_id,
         "title_id": target.title_id or None,
         "console": target.console or "Switch",
-        "title": tdb.title if tdb is not None else (target.display_title or local["title"]),
+        "title": target.local_title or (tdb.title if tdb is not None else (target.display_title or local["title"])),
         "local_title": local["title"],
         "publisher": local["publisher"] or (tdb.publisher if tdb else "") or (listed.publisher if listed else ""),
         "developer": tdb.developer if tdb else "",
@@ -1291,7 +1337,7 @@ def _full_record(result: TargetResult, generated_at: str) -> dict[str, Any]:
         "gametdb_code": target.code or None,
         "gametdb_match": target.match_method or None,
         "sgdb_game_id": result.sgdb_game_id,
-        "gametdb": tdb.metadata() if tdb is not None else None,
+        "gametdb": tdb.metadata(language) if tdb is not None else None,
         "eshop": listed.metadata() if listed is not None else None,
         "art": result.art,
         "sources": local["sources"],
@@ -1318,7 +1364,7 @@ def _write_metadata(ctx: _Context, results: list[TargetResult]) -> int:
             counter += 1
         used_files.add(filename.lower())
 
-        record = _full_record(result, generated_at)
+        record = _full_record(result, generated_at, opts.language)
         record["metadata_file"] = f"metadata/{filename}"
         try:
             atomic_write_text(meta_dir / filename, _json_text(record))
@@ -1382,7 +1428,7 @@ def _update_info_txt(
     if game.form != "folder":
         return False
     tdb = db.get(code) if code else None
-    title = (tdb.title if tdb is not None else "") or fallback_title
+    title = fallback_title or (tdb.title if tdb is not None else "")
     publisher = (tdb.publisher if tdb is not None else "") or fallback_publisher
     if tdb is None and not title and not publisher:
         return False
@@ -1440,7 +1486,7 @@ def _write_nsp_facts(ctx: _Context, results: list[TargetResult]) -> int:
             wanted: dict[str, str | None] = {}
             if not console_read_it and "size" in current:
                 wanted["size"] = None
-            title = tdb.title if tdb else store_game.name if store_game else ""
+            title = target.local_title or (tdb.title if tdb else store_game.name if store_game else "")
             publisher = tdb.publisher if tdb else store_game.publisher if store_game else ""
             for key, value in (("title", title), ("publisher", publisher)):
                 # (over this tool's own earlier word: the match may have been corrected since)
@@ -1785,10 +1831,10 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
             target.set_code(code, "manual")
             found = db.get(code)
             if found is not None:
-                target.display_title = found.title
+                target.display_title, target.local_title = found.title, found.title_in(ctx.options.language)
                 if found.title and found.title not in target.titles:
                     target.titles.append(found.title)
-                say(f"  Using [{found.code}] {found.title}.")
+                say(f"  Using [{found.code}] {_display_title(target)}.")
             else:
                 say(f"  Note: [{code}] is not in the cached GameTDB list; artwork will still be requested under that code.")
             return
@@ -1821,7 +1867,7 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
             if game.release_date:
                 extras.append(game.release_date[:4])
             suffix = " — " + ", ".join(extras) if extras else ""
-            say(f"  {number:>2}. [{game.code}] {game.title}{suffix}")
+            say(f"  {number:>2}. [{game.code}] {game.title_in(ctx.options.language) or game.title}{suffix}")
         choice = ask("  Choose 1-10, enter another name, 's' SteamGridDB, code:XXXXX, or press Enter to skip: ")
         if choice is None:
             return
@@ -1834,10 +1880,10 @@ def _interactive_resolve(ctx: _Context, target: Target, input_fn: Any, output_fn
             if 1 <= number <= len(results):
                 picked = results[number - 1]
                 target.set_code(picked.code, "manual-search")
-                target.display_title = picked.title
+                target.display_title, target.local_title = picked.title, picked.title_in(ctx.options.language)
                 if picked.title and picked.title not in target.titles:
                     target.titles.append(picked.title)
-                say(f"  Using [{picked.code}] {picked.title}.")
+                say(f"  Using [{picked.code}] {_display_title(target)}.")
                 return
             say(f"  Choose a number from 1 to {len(results)}.")
             continue
@@ -1896,6 +1942,7 @@ def run(
         refresh=options.refresh_gametdb,
         offline=options.offline,
         log=reporter.info,
+        language=options.language,
     )
     try:
         db = load_gametdb(
@@ -1971,7 +2018,7 @@ def run(
     elif not options.sgdb_key and any(k not in options.skip for k in ("wrap", "front", "icon", "background")) and not options.offline:
         reporter.detail("No SteamGridDB key: using GameTDB, the Nintendo eShop and Steam, which need none.")
 
-    ctx = _Context(options, layout, db, http, reporter, SgdbRuntime(sgdb_client, reporter), Steam(http), sgdb_matches, disc_db)
+    ctx = _Context(options, layout, db, http, reporter, SgdbRuntime(sgdb_client, reporter), Steam(http, options.language), sgdb_matches, disc_db)
 
     for line in report.close:
         reporter.info(f"  Matched under another name: {line}")
@@ -2106,7 +2153,7 @@ def run(
         target = result.target
         tdb = result.gametdb
         listed = target.eshop
-        fallback_title = (tdb.title if tdb is not None else "") or target.display_title or (listed.name if listed else "")
+        fallback_title = target.local_title or (tdb.title if tdb is not None else "") or target.display_title or (listed.name if listed else "")
         fallback_publisher = (tdb.publisher if tdb is not None else "") or (listed.publisher if listed else "")
         for game in target.games:
             # An update's or DLC's own folder is not a game in the menu: its base is the one to name.

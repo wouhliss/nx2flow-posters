@@ -32,9 +32,9 @@ EUROPE_URL = (
     "https://searching.nintendo-europe.com/en/select"
     "?q=*&fq=type:GAME%20AND%20application_id_s:{title_id}&rows=1&wt=json"
 )
-_EUROPE = "europe"  # the file its answers are kept in
 # The first list names nearly everything; the others are only read for a title it lacks.
 REGIONS = ("US.en", "GB.en", "JP.ja")
+FRENCH_REGIONS = ("FR.fr", *REGIONS)
 CACHE_MAX_AGE_DAYS = 7
 _CACHE_SCHEMA = 1
 _MAX_JSON_BYTES = 400 * 1024 * 1024
@@ -80,6 +80,7 @@ class EshopGame:
     release_date: str = ""
     genres: list[str] = field(default_factory=list)
     description: str = ""
+    language: str = ""  # Of the list it is from, "FR"
 
     @property
     def is_switch2(self) -> bool:
@@ -114,7 +115,7 @@ def _date(value: Any) -> str:
     return f"{text[:4]}-{text[4:6]}-{text[6:]}" if re.fullmatch(r"\d{8}", text) else ""
 
 
-def parse_titledb(listed: Any) -> list[EshopGame]:
+def parse_titledb(listed: Any, *, language: str = "", describe_all: bool = False) -> list[EshopGame]:
     """Base games of one titledb region file, one per title id."""
     if not isinstance(listed, dict):
         return []
@@ -143,13 +144,14 @@ def parse_titledb(listed: Any) -> list[EshopGame]:
             screenshots=[u for u in map(_picture, shots if isinstance(shots, list) else []) if u][:_MAX_SCREENSHOTS],
             release_date=_date(entry.get("releaseDate")),
             genres=[g for g in (genres if isinstance(genres, list) else []) if isinstance(g, str)],
-            # GameTDB already describes Switch games; keeping only these keeps the cache small.
-            description=str(entry.get("description") or "").strip() if title_id.startswith("04") else "",
+            # GameTDB already describes Switch games in English; keeping only these keeps the cache small.
+            description=str(entry.get("description") or "").strip() if describe_all or title_id.startswith("04") else "",
+            language=language,
         )
     return [game for _, game in best.values()]
 
 
-def _europe_game(raw: Any, title_id: str) -> EshopGame | None:
+def _europe_game(raw: Any, title_id: str, language: str = "") -> EshopGame | None:
     try:
         found = raw["response"]["docs"][0]
         name = without_edition(_plain(found["title"]))
@@ -167,6 +169,7 @@ def _europe_game(raw: Any, title_id: str) -> EshopGame | None:
         release_date=str(found.get("date_from") or "")[:10],
         genres=[g for g in genres if isinstance(g, str)] if isinstance(genres, list) else [],
         description=str(found.get("excerpt") or "").strip(),
+        language=language,
     )
 
 
@@ -182,7 +185,11 @@ class EshopCatalog:
         offline: bool = False,
         max_age_days: int = CACHE_MAX_AGE_DAYS,
         log: Callable[[str], None] | None = None,
+        language: str = "EN",
     ) -> None:
+        self.language = language
+        self.regions = FRENCH_REGIONS if language == "FR" else REGIONS
+        self._europe = "europe" if language == "EN" else f"europe-{language.lower()}"  # the file its answers are kept in
         self.cache_dir = cache_dir / "eshop"
         self.http = None if offline else http
         self.refresh = refresh
@@ -190,37 +197,42 @@ class EshopCatalog:
         self.log = log or (lambda text: None)
         self._regions: dict[str, dict[str, EshopGame]] = {}
         self._europe_down = False
-        self._by_name: dict[str, EshopGame] | None = None
+        self._by_name: dict[str, dict[str, EshopGame]] = {}
 
     def __len__(self) -> int:
-        return len(self._region(REGIONS[0]))
+        return len(self._region(self.regions[0]))
 
     def get(self, title_id: str) -> EshopGame | None:
         """The game with this title id (or whose update/DLC it is)."""
         wanted = base_title_id(title_id)
         if not wanted:
             return None
-        for region in REGIONS:
+        for region in self.regions:
             game = self._region(region).get(wanted)
             if game is not None:
                 return game
         return self._ask_europe(wanted)
 
+    def english_name(self, title_id: str) -> str:
+        """The name other lists know a game by, when this one names it in another language."""
+        game = self._region(REGIONS[0]).get(base_title_id(title_id))
+        return game.name if game is not None else ""
+
     def _ask_europe(self, title_id: str) -> EshopGame | None:
         """One title from Nintendo of Europe's search; what it told is kept for offline runs."""
-        path = self.cache_dir / f"{_EUROPE}.json.gz"
-        if _EUROPE not in self._regions:
-            self._regions[_EUROPE] = {game.id: game for game in self._read_cache(path)}
-        known = self._regions[_EUROPE]
+        path = self.cache_dir / f"{self._europe}.json.gz"
+        if self._europe not in self._regions:
+            self._regions[self._europe] = {game.id: game for game in self._read_cache(path)}
+        known = self._regions[self._europe]
         if title_id in known or self.http is None or self._europe_down:
             return known.get(title_id)
         try:
-            raw = self.http.get_json(EUROPE_URL.format(title_id=title_id))
+            raw = self.http.get_json(EUROPE_URL.format(title_id=title_id).replace("/en/", f"/{self.language.lower()}/", 1))
         except NetworkError as exc:
             self._europe_down = True  # not asked again for every game
             self.log(f"Warning: could not ask Nintendo of Europe's game search ({exc})")
             return None
-        game = _europe_game(raw, title_id)
+        game = _europe_game(raw, title_id, self.language)
         if game is not None:
             known[title_id] = game
             self._write_cache(path, list(known.values()))
@@ -228,18 +240,24 @@ class EshopCatalog:
 
     def match_title(self, titles: Iterable[str]) -> EshopGame | None:
         """The game with exactly one of these names (case, accents and punctuation aside)."""
-        if self._by_name is None:
-            self._by_name = {}
-            for game in self._region(REGIONS[0]).values():
-                key = match_key(game.name)
-                known = self._by_name.get(key)
-                if key and (known is None or (not known.icon and game.icon)):
-                    self._by_name[key] = game
-        for title in titles:
-            key = match_key(without_edition(title))
-            if key and key in self._by_name:
-                return self._by_name[key]
+        keys = [key for title in titles if (key := match_key(without_edition(title)))]
+        for region in self.regions[: self.regions.index(REGIONS[0]) + 1]:  # (this language's, then the English one)
+            by_name = self._names_of(region) if keys else {}
+            for key in keys:
+                if key in by_name:
+                    # (found by its English name: told of in this language, if it can be)
+                    return self._region(self.regions[0]).get(by_name[key].id, by_name[key])
         return None
+
+    def _names_of(self, region: str) -> dict[str, EshopGame]:
+        if region not in self._by_name:
+            names = self._by_name[region] = {}
+            for game in self._region(region).values():
+                key = match_key(game.name)
+                known = names.get(key)
+                if key and (known is None or (not known.icon and game.icon)):
+                    names[key] = game
+        return self._by_name[region]
 
     # -- loading ------------------------------------------------------------
 
@@ -289,7 +307,8 @@ class EshopCatalog:
                 body = packed.read(_MAX_JSON_BYTES + 1)
             if len(body) > _MAX_JSON_BYTES:
                 raise NetworkError("the title list is unexpectedly large")
-        games = parse_titledb(json.loads(body))
+        language = region[-2:].upper()
+        games = parse_titledb(json.loads(body), language=language, describe_all=language == "FR")
         if not games:
             raise NetworkError("the title list has no games in it")
         return games

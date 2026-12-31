@@ -29,7 +29,8 @@ class SteamArt:
 class Steam:
     """One failed connection turns Steam off for the rest of the run, so it can't slow every game."""
 
-    def __init__(self, http: HttpClient) -> None:
+    def __init__(self, http: HttpClient, language: str = "EN") -> None:
+        self.context = {"language": "french", "country_code": "FR"} if language == "FR" else {"language": "english", "country_code": "US"}
         self.http = http
         self.fatal = ""
         self._lock = threading.Lock()
@@ -68,7 +69,7 @@ class Steam:
         art = SteamArt(app_id, name)
         query = {
             "ids": [{"appid": app_id}],
-            "context": {"language": "english", "country_code": "US"},
+            "context": self.context,
             "data_request": {"include_assets": True},
         }
         # Newer games keep their pictures under a hashed path that only this call tells.

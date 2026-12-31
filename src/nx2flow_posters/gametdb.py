@@ -18,8 +18,8 @@ from .http import HttpClient, NetworkError
 from .names import clean_title, loose_words, match_key, numbers, without_edition, without_extras, words
 from .nx2flow import atomic_write_bytes, atomic_write_text, read_settings
 
-GAMETDB_URL = "https://www.gametdb.com/switchtdb.zip?LANG=EN"
-# (no LANG: with one, only the games in that language are listed)
+# (no LANG: with one, descriptions in other languages, and the Wii's games not in it, are left out)
+GAMETDB_URL = "https://www.gametdb.com/switchtdb.zip"
 GAMETDB_WII_URL = "https://www.gametdb.com/wiitdb.zip"
 CACHE_MAX_AGE_DAYS = 7
 _LANG_SUFFIX_RE = re.compile(r"\s*\([A-Z]{2}(?:,\s*[A-Z]{2})*\)\s*$")
@@ -114,6 +114,10 @@ class TdbGame:
                 return title
         return clean_display_name(self.raw_name) or self.code
 
+    def title_in(self, language: str) -> str:
+        """The title in this language ("FR"), or '' when the list doesn't have it. ``title`` is what games are matched by."""
+        return self.locales.get(language, {}).get("title", "").strip()
+
     @property
     def synopsis(self) -> str:
         english = self.locales.get("EN", {}).get("synopsis", "").strip()
@@ -125,12 +129,12 @@ class TdbGame:
                 return synopsis
         return ""
 
-    def metadata(self) -> dict[str, Any]:
-        """JSON-serializable metadata shown/stored by the tool."""
+    def metadata(self, language: str = "EN") -> dict[str, Any]:
+        """JSON-serializable metadata shown/stored by the tool, in this language where the list has it."""
         return {
             "source": "GameTDB",
             "code": self.code,
-            "title": self.title,
+            "title": self.title_in(language) or self.title,
             "name": self.raw_name,
             "type": self.type,
             "region": self.region,
@@ -144,7 +148,7 @@ class TdbGame:
             "modes": self.modes,
             "ratings": self.ratings,
             "descriptors": self.descriptors,
-            "synopsis": self.synopsis,
+            "synopsis": self.locales.get(language, {}).get("synopsis", "").strip() or self.synopsis,
             "locales": self.locales,
         }
 

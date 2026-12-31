@@ -175,7 +175,7 @@ def test_load_gametdb_offline_cache_and_download(tmp_path: Path):
         load_gametdb(cache, FakeHttp(default=NetworkError("offline")))
 
     zip_bytes = make_tdb_zip(ENTRIES)
-    http = FakeHttp({"https://www.gametdb.com/switchtdb.zip?LANG=EN": zip_bytes})
+    http = FakeHttp({"https://www.gametdb.com/switchtdb.zip": zip_bytes})
     db = load_gametdb(cache, http)
     assert len(db) == len(ENTRIES)
     assert cache_path_for(cache).is_file()
@@ -187,7 +187,7 @@ def test_load_gametdb_offline_cache_and_download(tmp_path: Path):
     assert len(db2) == len(ENTRIES)
 
     # --refresh-gametdb re-downloads.
-    http3 = FakeHttp({"https://www.gametdb.com/switchtdb.zip?LANG=EN": zip_bytes})
+    http3 = FakeHttp({"https://www.gametdb.com/switchtdb.zip": zip_bytes})
     load_gametdb(cache, http3, refresh=True)
     assert len(http3.calls) == 1
 
@@ -206,7 +206,7 @@ def test_load_gametdb_offline_cache_and_download(tmp_path: Path):
 
 def test_load_gametdb_rejects_non_zip(tmp_path: Path):
     cache = tmp_path / "cache"
-    http = FakeHttp({"https://www.gametdb.com/switchtdb.zip?LANG=EN": b"<html>nope</html>"})
+    http = FakeHttp({"https://www.gametdb.com/switchtdb.zip": b"<html>nope</html>"})
     with pytest.raises(GameTDBError):
         load_gametdb(cache, http)
 
