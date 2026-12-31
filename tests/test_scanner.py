@@ -7,11 +7,12 @@ import pytest
 from nx2flow_posters.nx2flow import LayoutError, resolve_layout, to_card_path
 from nx2flow_posters.scanner import (
     fnv1a64,
+    file_title_of,
     id_in_name,
+    menu_name,
     nacp_info,
     npdm_program_id,
     part_name,
-    plain_name,
     read_nup,
     scan_games,
     xci_games,
@@ -45,9 +46,10 @@ def test_part_names_follow_nupparts_rules():
     assert part_name("Game.txt") is None
 
 
-def test_plain_name_and_id_in_name():
-    assert plain_name("My_Game [0100abcd00000000][v0].nsp") == "My Game"
-    assert plain_name("Game (USA).nup") == "Game"
+def test_names_of_files_and_id_in_name():
+    assert file_title_of("My_Game [0100abcd00000000][v0].nsp") == "My Game"
+    assert file_title_of("Game (USA).nup") == "Game"
+    assert menu_name("My_Game [0100abcd00000000][v0].nsp") == "My_Game"  # as the menu shows it
     assert id_in_name("Game [0100ABCD00000000].nsp") == "0100abcd00000000"
     assert id_in_name("No id here.nsp") == ""
 
@@ -284,3 +286,82 @@ def test_unnamed_folder_titles_use_cache_and_placeholder_detection(tmp_path: Pat
     game = next(g for g in found if g.title_id == "0100eeee00000002")
     assert game.title == "Nice Folder Name" and game.own_title == ""
     assert game.title_unknown is True  # placeholder title still needs repair in info.txt
+
+
+def _scan(root: Path) -> list:
+    return scan_games(resolve_layout(root))[0]
+
+
+def test_nsp_takes_the_title_the_console_read(tmp_path: Path):
+    root = _card(tmp_path)
+    data = make_nsp("0100000000010000")
+    (root / "nx2-flow" / "games" / "smo.nsp").write_bytes(data)
+    facts = root / "nx2-flow" / "cache" / "0100000000010000.nspfacts"
+    facts.parent.mkdir()
+    facts.write_text(f"bits=64\nsize={len(data)}\ntitle=Super Mario Odyssey\npublisher=Nintendo\nversion=1.3.0\n", encoding="utf-8")
+    game, = _scan(root)
+    assert (game.title, game.publisher, game.version, game.file_title) == ("Super Mario Odyssey", "Nintendo", "1.3.0", "smo")
+    # This tool's own earlier match (no "bits"), and another dump's facts, are not the game's word.
+    for text in (f"size={len(data)}\ntitle=A Guess\n", "bits=64\nsize=1\ntitle=Another Dump\n"):
+        facts.write_text(text, encoding="utf-8")
+        assert _scan(root)[0].title == "smo"
+
+
+def test_titles_from_the_folder_and_from_the_menu(tmp_path: Path):
+    root = _card(tmp_path)
+    games = root / "nx2-flow" / "games"
+    release = games / "Super.Mario.Odyssey.NSW-GROUP"
+    release.mkdir()
+    (release / "0100000000010000.nsp").write_bytes(make_nsp("0100000000010000"))
+    (release / "0100000000010800.nsp").write_bytes(make_nsp("0100000000010800"))
+    shelf = games / "Movies"  # Named as a folder of nx2-flow's own, and isn't.
+    shelf.mkdir()
+    (shelf / "a.nsp").write_bytes(make_nsp("0100000000020000"))
+    (shelf / "b.nsp").write_bytes(make_nsp("0100000000030000"))
+    (root / "nx2-flow" / "names.txt").write_text("0100000000020000=My Name For It\n", encoding="utf-8")
+    by_id = {game.title_id: game for game in _scan(root)}
+    assert set(by_id) == {"0100000000010000", "0100000000020000", "0100000000030000"}
+    assert by_id["0100000000010000"].title == "Super Mario Odyssey"
+    assert by_id["0100000000020000"].folder_title == "" and by_id["0100000000020000"].other_titles == ["My Name For It"]
+
+
+def test_whole_nups_whose_names_look_like_parts(tmp_path: Path):
+    root = _card(tmp_path)
+    games = root / "nx2-flow" / "games"
+    for number in (7, 8):
+        (games / f"Some.Name.{number}.nup").write_bytes(make_nup(f"010000000000{number}000", f"Name {number}", "Pub"))
+    # A run of parts with a stray one after a gap: the run is the game.
+    data = make_nup("0100000000001000", "Cut", "Pub")
+    (games / "Cut.nup.001").write_bytes(data[:100])
+    (games / "Cut.nup.002").write_bytes(data[100:])
+    (games / "Cut.nup.009").write_bytes(b"stray")
+    (games / "Notes.²").write_bytes(b"not a number")
+    assert [(game.title, len(game.parts)) for game in _scan(root)] == [("Cut", 2), ("Name 7", 1), ("Name 8", 1)]
+
+
+def test_scan_looks_as_deep_as_the_menu(tmp_path: Path):
+    root = _card(tmp_path)
+    folder = root / "nx2-flow" / "games"
+    for level in range(5):
+        (folder / f"level{level}.nup").write_bytes(make_nup(f"010000000000{level}000", f"Level {level}", "Pub"))
+        folder = folder / "deeper"
+        folder.mkdir()
+    assert [game.title for game in _scan(root)] == ["Level 0", "Level 1", "Level 2", "Level 3"]
+
+
+def test_info_txt_from_notepad_and_every_language_of_a_nacp(tmp_path: Path):
+    root = _card(tmp_path)
+    folder = make_game_folder(root / "nx2-flow" / "games" / "x", "0100000000010000", "", "", info=False)
+    (folder / "info.txt").write_text("title_id=0x0100ABCD00010000\ntitle=日本語の名前\n", encoding="utf-8-sig")
+    nacp = bytearray(make_nacp("日本語の名前", "Pub"))
+    nacp[0x300 : 0x300 + 12] = b"English Name"
+    (folder / "control.nacp").write_bytes(nacp)
+    game, = _scan(root)
+    assert (game.title_id, game.title) == ("0100abcd00010000", "日本語の名前")
+    assert game.other_titles == ["日本語の名前", "English Name"]
+
+
+def test_a_card_dump_is_told_by_its_header(tmp_path: Path):
+    root = _card(tmp_path)
+    (root / "nx2-flow" / "games" / "Dump.nsp").write_bytes(b"\0" * 0x100 + b"HEAD" + b"\0" * 64)
+    assert _scan(root)[0].form == "xci"

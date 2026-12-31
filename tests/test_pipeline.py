@@ -140,8 +140,7 @@ def test_full_pipeline_game_tdb_only(tmp_path: Path):
 
     # NSP facts let the menu show GameTDB's title/publisher without console keys.
     facts = (data / "cache" / f"{other_id}.nspfacts").read_text(encoding="utf-8")
-    nsp_size = (games_dir / "Other Game [0100bbbb00000000].nsp").stat().st_size
-    assert f"size={nsp_size}" in facts and "title=Other Game" in facts and "publisher=Other Publisher" in facts
+    assert facts.splitlines() == ["title=Other Game", "publisher=Other Publisher"]
     assert report.nsp_facts_written == 1
     assert not (data / "cache" / f"{fresh_id}.nspfacts").exists()  # folder game, not NSP
 
@@ -178,8 +177,7 @@ def test_full_pipeline_game_tdb_only(tmp_path: Path):
     assert (data / "folders" / "Other_Unsafe_Name.png").is_file()
     assert report.folder_pictures_written == 2
 
-    # Network was only used for GameTDB art, never for SGDB (no key).
-    assert all("gametdb" in url for url, _ in http.calls)
+    # Without a key, SteamGridDB is never contacted.
     assert not any("steamgriddb" in url for url, _ in http.calls)
 
     # No leftover temporary .part files.
@@ -420,11 +418,16 @@ def test_nsp_facts_preserve_console_data_and_can_be_disabled(tmp_path: Path):
     assert "bits=64" in merged and "version=1.0.0" in merged
     assert "title=Other Game" in merged and "publisher=Other Publisher" in merged
 
-    # A stale size is replaced so the menu will not apply it to a different dump.
-    facts_path.write_text("size=1\ntitle=Stale\n", encoding="utf-8")
+    # Written with a size by an earlier version of this tool, which keeps the console from ever
+    # reading the NSP and learning that it is 32-bit: the size goes.
+    facts_path.write_text(f"size={nsp_size}\ntitle=Stale\n", encoding="utf-8")
     run(_options(root, cache, skip=set(skip_art), jobs=1), http=FakeHttp({}), reporter=Reporter(quiet=True))
-    replaced = facts_path.read_text(encoding="utf-8")
-    assert f"size={nsp_size}" in replaced and "Stale" not in replaced
+    assert facts_path.read_text(encoding="utf-8").splitlines() == ["title=Other Game", "publisher=Other Publisher"]
+
+    # A 32-bit game the console has read stays one.
+    facts_path.write_text(f"aspace=0\nbits=32\nsize={nsp_size}\n", encoding="utf-8")
+    run(_options(root, cache, skip=set(skip_art), jobs=1), http=FakeHttp({}), reporter=Reporter(quiet=True))
+    assert "bits=32" in facts_path.read_text(encoding="utf-8") and f"size={nsp_size}" in facts_path.read_text(encoding="utf-8")
 
     # Disabled: the facts file is left untouched.
     facts_path.unlink()
@@ -661,3 +664,80 @@ def test_numeric_folder_game_interactive_tdb_pick_writes_real_title(tmp_path: Pa
     assert report2.matched == 1 and report2.unmatched == []
     assert report2.results[0].target.match_method in ("gametdb-name", "ids.txt")
     assert (folder / "info.txt").read_text(encoding="utf-8") == info
+
+
+NO_ART = {"wrap", "front", "icon", "background", "folder-pictures"}
+
+
+def test_close_matches_are_used_reported_and_not_made_permanent(tmp_path: Path):
+    root, data, games_dir = _card(tmp_path)
+    cache = tmp_path / "cache"
+    write_tdb_cache(cache, TDB_ENTRIES)
+    title_id = "0100f00d00000000"
+    (games_dir / f"Mystery Game Deluxe Edition [{title_id}].nsp").write_bytes(make_nsp(title_id))
+    reporter = Reporter(quiet=True)
+    report = run(_options(root, cache, skip=set(NO_ART)), http=FakeHttp({}), reporter=reporter)
+    assert report.results[0].target.code == "MYSTC" and report.results[0].target.match_method == "gametdb-close"
+    assert report.close == ['"Mystery Game Deluxe Edition" = [MYSTC] Mystery Game']
+    assert any("Matched under another name" in line for line in reporter.messages)
+    assert not (data / "covers" / "ids.txt").exists()
+
+    # A title given with --assign wins, is kept, and replaces the title written from the wrong match.
+    facts = data / "cache" / f"{title_id}.nspfacts"
+    assert "title=Mystery Game" in facts.read_text(encoding="utf-8")
+    report = run(_options(root, cache, skip=set(NO_ART), assign={"Mystery Game Deluxe Edition": "OTHER"}),
+                 http=FakeHttp({}), reporter=Reporter(quiet=True))
+    assert report.results[0].target.match_method == "assigned" and report.close == []
+    assert f"{title_id}=OTHER" in (data / "covers" / "ids.txt").read_text(encoding="utf-8")
+    assert "title=Other Game" in facts.read_text(encoding="utf-8")
+
+
+def test_a_saved_steamgriddb_pick_beats_a_close_match(tmp_path: Path):
+    root, data, games_dir = _card(tmp_path)
+    cache = tmp_path / "cache"
+    write_tdb_cache(cache, TDB_ENTRIES)
+    title_id = "0100f00d00000000"
+    (games_dir / f"Mystery Game Deluxe Edition [{title_id}].nsp").write_bytes(make_nsp(title_id))
+    (data / "metadata").mkdir()
+    (data / "metadata" / "sgdb-matches.json").write_text(json.dumps({title_id: {"id": 777, "name": "Mine"}}), encoding="utf-8")
+    report = run(_options(root, cache, skip=set(NO_ART)), http=FakeHttp({}), reporter=Reporter(quiet=True))
+    assert report.results[0].target.code == "" and report.sgdb_matched == 1
+
+
+def test_unmatched_games_come_with_suggestions(tmp_path: Path):
+    root, data, games_dir = _card(tmp_path)
+    cache = tmp_path / "cache"
+    write_tdb_cache(cache, TDB_ENTRIES)
+    title_id = "0100f00d00000000"
+    (games_dir / f"Fresh Game Returns [{title_id}].nsp").write_bytes(make_nsp(title_id))
+    report = run(_options(root, cache, skip=set(NO_ART)), http=FakeHttp({}), reporter=Reporter(quiet=True))
+    assert report.unmatched == ["Fresh Game Returns"]
+    assert [game.code for game in report.suggestions["Fresh Game Returns"]] == ["FRESH"]
+
+    # In a terminal they are listed at once: a number is all that has to be typed.
+    prompts: list[str] = []
+
+    def input_fn(prompt: str) -> str:
+        prompts.append(prompt)
+        return "1"
+
+    report = run(_options(root, cache, skip=set(NO_ART), interactive=True), http=FakeHttp({}), reporter=Reporter(quiet=True),
+                 input_fn=input_fn, output_fn=lambda line: None)
+    assert report.results[0].target.code == "FRESH" and len(prompts) == 1
+
+
+def test_a_game_with_no_id_is_filed_as_the_menu_names_it(tmp_path: Path):
+    root, data, games_dir = _card(tmp_path)
+    cache = tmp_path / "cache"
+    write_tdb_cache(cache, TDB_ENTRIES)
+    (games_dir / "Fresh_Game.NSW-GROUP.xci").write_bytes(b"no header")
+    report = run(_options(root, cache, skip=set(NO_ART)), http=FakeHttp({}), reporter=Reporter(quiet=True))
+    target = report.results[0].target
+    assert (target.title, target.code, target.art_id) == ("Fresh Game", "FRESH", "Fresh_Game.NSW-GROUP")
+
+
+def test_offline_run_without_art_makes_no_network_calls(tmp_path: Path):
+    root, data, games_dir, cache = _make_fixture(tmp_path)
+    http = FakeHttp({})
+    report = run(_options(root, cache, offline=True), http=http, reporter=Reporter(quiet=True))
+    assert report.matched == 2 and http.calls == [] and report.errors == []

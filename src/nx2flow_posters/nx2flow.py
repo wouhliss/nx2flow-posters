@@ -92,7 +92,7 @@ def read_settings(path: Path) -> dict[str, str]:
 
 def parse_settings(text: str) -> dict[str, str]:
     out: dict[str, str] = {}
-    for raw in text.splitlines():
+    for raw in text.removeprefix("\ufeff").splitlines():  # (Notepad's byte order mark)
         line = raw.strip()
         if not line or line.startswith("#"):
             continue

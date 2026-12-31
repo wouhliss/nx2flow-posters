@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from .names import clean_title, words
 from .nx2flow import Layout, parse_settings, read_settings, to_card_path
 
 MAX_PARTS = 64
@@ -67,10 +68,19 @@ class Game:
     own_title: str = ""  # Title read from the game itself (not the file name)
     file_title: str = ""  # Title derived from the file/folder name
     title_unknown: bool = False  # No real title found; title is a placeholder folder/id
+    menu_title: str = ""  # The file name as the menu shows it, release tags and all
+    other_titles: list[str] = field(default_factory=list)  # Other languages', the user's own name for it
+    folder_title: str = ""  # Name of the folder that holds this game alone
+    id_title: str = ""  # Name its title id is listed under, when its files have none
 
     @property
     def has_id(self) -> bool:
         return bool(_GAME_ID_RE.match(self.title_id))
+
+    @property
+    def is_nameless(self) -> bool:
+        """Neither the game nor its file's name says what it is called."""
+        return title_is_placeholder(self.own_title, self.title_id) and title_is_placeholder(self.file_title, self.title_id)
 
     @property
     def is_update(self) -> bool:
@@ -85,7 +95,7 @@ class _PartName:
 
 
 def _digits(text: str) -> int | None:
-    if 1 <= len(text) <= 4 and text.isdigit():
+    if 1 <= len(text) <= 4 and text.isascii() and text.isdigit():
         return int(text)
     return None
 
@@ -113,13 +123,13 @@ def part_name(name: str) -> _PartName | None:
     value = _part_word(ext)
     if value is not None:
         return _PartName("word", value, stem)
-    if 2 <= len(ext) <= 3 and stem.lower().endswith(".nup") and ext.isalpha():
+    if 2 <= len(ext) <= 3 and stem.lower().endswith(".nup") and re.fullmatch("[a-z]+", ext):
         # split's own way: Game.nup.aa, .ab ... (base-26)
         value = 0
-        for ch in ext.lower():
+        for ch in ext:
             value = value * 26 + (ord(ch) - ord("a"))
         return _PartName("letters", value, stem)
-    if len(ext) == 3 and ext[:2].lower() == "nu" and ext[2].isdigit():
+    if len(ext) == 3 and ext[:2].lower() == "nu" and ext[2] in "0123456789":
         return _PartName("nux", int(ext[2]), stem)
     if ext.lower() == "nup" and stem:
         prev = stem.rfind(".")
@@ -137,14 +147,16 @@ def part_name(name: str) -> _PartName | None:
     return None
 
 
-def plain_name(name: str) -> str:
-    """A file's name without its ending and bracketed tags, like the menu's PlainName."""
-    stem = name
-    dot = stem.rfind(".")
-    if dot > 0:
-        stem = stem[:dot]
-    cleaned = _PLAIN_BRACKETS_RE.sub("", stem).replace("_", " ").strip()
-    return cleaned or name
+def menu_name(name: str) -> str:
+    """The menu's PlainName to the letter: what it files a game with no title id under."""
+    stem = name[: name.rfind(".")] if "." in name else name
+    return _PLAIN_BRACKETS_RE.sub("", stem).strip() or name
+
+
+def file_title_of(name: str) -> str:
+    """The game's title as a file's name tells it, without its ending and release tags."""
+    dot = name.rfind(".")
+    return clean_title(name[:dot] if dot > 0 else name) or name
 
 
 def id_in_name(name: str) -> str:
@@ -225,38 +237,50 @@ def read_at(parts: list[Path], offset: int, size: int) -> bytes:
 # NACP / NPDM helpers
 
 
-def nacp_info(nacp: bytes) -> tuple[str, str, str]:
-    """Title, publisher and display version from a control.nacp blob.
+def _nacp_entries(nacp: bytes) -> list[tuple[str, str]]:
+    """(title, publisher) of each language a control.nacp has.
 
     Supports uncompressed format 0 (16 language entries) and Horizon OS 21+
     raw-DEFLATE compressed format 1 (32 entries), like nx2-flow's FromNacp.
     """
     if len(nacp) < 0x3070:
-        return "", "", ""
+        return []
     entries = nacp
     count = 16
     fmt = nacp[0x3215] if len(nacp) > 0x3215 else 0
     if fmt == 1:
         compressed_size = _le16(nacp, 0)
         if compressed_size <= 0 or compressed_size > 0x2FFE or 2 + compressed_size > len(nacp):
-            return "", "", ""
+            return []
         try:
             inflater = zlib.decompressobj(-15)
             entries = inflater.decompress(nacp[2 : 2 + compressed_size], 32 * 0x300)
         except zlib.error:
-            return "", "", ""
+            return []
         count = 32
-    title = publisher = ""
+    found: list[tuple[str, str]] = []
     for index in range(count):
         base = index * 0x300
         if base + 0x300 > len(entries):
             break
         title = _cstring(entries, base, 0x200)
         if title:
-            publisher = _cstring(entries, base + 0x200, 0x100)
-            break
-    version = _cstring(nacp, 0x3060, 0x10)
-    return title, publisher, version
+            found.append((title, _cstring(entries, base + 0x200, 0x100)))
+    return found
+
+
+def nacp_info(nacp: bytes) -> tuple[str, str, str]:
+    """Title, publisher (the first language that has one) and display version."""
+    if len(nacp) < 0x3070:
+        return "", "", ""
+    entries = _nacp_entries(nacp)
+    title, publisher = entries[0] if entries else ("", "")
+    return title, publisher, _cstring(nacp, 0x3060, 0x10)
+
+
+def nacp_titles(nacp: bytes) -> list[str]:
+    """The game's title in every language its control data has, each once."""
+    return list(dict.fromkeys(title for title, _ in _nacp_entries(nacp)))
 
 
 def npdm_program_id(npdm: bytes) -> int:
@@ -289,6 +313,7 @@ class NupFacts:
     publisher: str = ""
     version: str = ""
     icon: bytes | None = None
+    titles: list[str] = field(default_factory=list)  # Every language's
     packages: int = 0
     updates: int = 0
     addons: int = 0
@@ -353,6 +378,7 @@ def read_nup(parts: list[Path]) -> tuple[NupFacts, str]:
         if not raw:
             return
         title, publisher, version = nacp_info(raw)
+        target.titles.extend(name for name in nacp_titles(raw) if name not in target.titles)
         if not target.title and title:
             target.title = title
         if not target.publisher and publisher:
@@ -412,8 +438,10 @@ def read_nup(parts: list[Path]) -> tuple[NupFacts, str]:
                 facts_out.version = _decode_text(raw)
         if not facts_out.title:
             raw = fact(pkg, 4)
-            if raw:
-                facts_out.title = _decode_text(raw)
+            title = _decode_text(raw) if raw else ""
+            # (a version number, "327680", where the title belongs: the control data has the real one)
+            if title and not (title_is_placeholder(title) and nacp_info(fact(pkg, 1) or b"")[0]):
+                facts_out.title = title
         if not facts_out.publisher:
             raw = fact(pkg, 5)
             if raw:
@@ -449,8 +477,6 @@ def nsp_title_id(parts: list[Path]) -> str:
             break
         raw = head[at:zero]
         at = zero + 1
-        if not raw:
-            break
         name = raw.decode("ascii", errors="ignore")
         if len(name) == 36 and name.lower().endswith(".tik"):
             try:
@@ -509,19 +535,28 @@ class _Container:
     nameless: bool = False
 
 
-_HEX_ID_TITLE_RE = re.compile(r"^\[?[0-9a-fA-F]{16}\]?$")
+# Folders that say what is in them, not which game it is: Game/base, Game/updates/65536, Game/dlc.
+_STRUCTURE_NAMES = {"base", "update", "updates", "dlc", "dlcs"}
+_NUMBER_WORD_RE = re.compile(r"v?\d+|[0-9a-f]{16}")
 
 
 def title_is_placeholder(title: str, title_id: str = "") -> bool:
-    """True for empty titles, bare numbers, or a raw title id used as a name."""
+    """True for empty titles, "base" or "updates", and only numbers, versions and title ids ("327680", "[0100...][v65536]")."""
     text = (title or "").strip()
     if not text:
         return True
     if title_id and text.lower() == title_id.lower():
         return True
-    if text.isdigit():
+    if text.lower() in _STRUCTURE_NAMES:
         return True
-    return bool(_HEX_ID_TITLE_RE.match(text))
+    found = words(text)
+    return bool(found) and all(_NUMBER_WORD_RE.fullmatch(word) for word in found)
+
+
+def is_update_or_dlc_folder(path: Path) -> bool:
+    """True for ``Game/updates/<number>`` and ``Game/dlc/<id>`` folders (and what is in them)."""
+    names = [path.name.lower(), path.parent.name.lower()]
+    return any(name in _STRUCTURE_NAMES and name != "base" for name in names)
 
 
 def _cached_game_metadata(layout: Layout, title_id: str) -> tuple[str, str, str]:
@@ -561,6 +596,20 @@ def _cached_game_metadata(layout: Layout, title_id: str) -> tuple[str, str, str]
     return title, publisher, version
 
 
+def _console_facts(layout: Layout, title_id: str, size: int) -> tuple[str, str, str]:
+    """What the console read of an NSP's own control data, with its keys: title, publisher, version.
+
+    Only the console writes ``bits``; a title without it is this tool's own
+    earlier match, which must not confirm itself.
+    """
+    if not title_id:
+        return "", "", ""
+    facts = read_settings(layout.data_dir / "cache" / f"{title_id}.nspfacts")
+    if not facts.get("bits") or facts.get("size") != str(size):
+        return "", "", ""
+    return facts.get("title", ""), facts.get("publisher", ""), facts.get("version", "")
+
+
 def is_game_folder(path: Path) -> bool:
     try:
         names = {entry.name for entry in path.iterdir()}
@@ -584,10 +633,11 @@ def _read_folder_game(path: Path, layout: Layout, card_path: str) -> Game:
     publisher = ""
     version = ""
     info_title_placeholder = False
+    other_titles: list[str] = []
     info_path = path / "info.txt"
     if info_path.is_file():
         info = parse_settings(info_path.read_text(encoding="utf-8", errors="replace"))
-        raw_id = info.get("title_id", "").strip()
+        raw_id = info.get("title_id", "").strip().lower().removeprefix("0x")
         if re.fullmatch(r"[0-9a-fA-F]{1,16}", raw_id or ""):
             value = int(raw_id, 16)
             if value:
@@ -617,18 +667,18 @@ def _read_folder_game(path: Path, layout: Layout, card_path: str) -> Game:
         value = npdm_program_id(npdm)
         if value:
             title_id = _hex16(value)
-    if not title or not publisher or not version:
-        for nacp_at in (path / "control.nacp", path / "control" / "control.nacp"):
-            if nacp_at.is_file():
-                nacp = _read_at(nacp_at, 0, 1 << 20)
-                t, p, v = nacp_info(nacp)
-                if not title and t and not title_is_placeholder(t, title_id):
-                    title = t
-                if not publisher and p:
-                    publisher = p
-                if not version and v:
-                    version = v
-                break
+    for nacp_at in (path / "control.nacp", path / "control" / "control.nacp"):
+        if nacp_at.is_file():
+            nacp = _read_at(nacp_at, 0, 1 << 20)
+            t, p, v = nacp_info(nacp)
+            other_titles = nacp_titles(nacp)
+            if not title and t and not title_is_placeholder(t, title_id):
+                title = t
+            if not publisher and p:
+                publisher = p
+            if not version and v:
+                version = v
+            break
     # Console/earlier-run caches can name a folder whose own files cannot.
     if title_id and (not title or not publisher or not version):
         cached_title, cached_publisher, cached_version = _cached_game_metadata(layout, title_id)
@@ -638,7 +688,7 @@ def _read_folder_game(path: Path, layout: Layout, card_path: str) -> Game:
             publisher = cached_publisher
         if not version:
             version = cached_version
-    file_title = plain_name(path.name + ".x")
+    file_title = clean_title(path.name)
     if title_is_placeholder(file_title, title_id):
         file_title = path.name
     if not title_id:
@@ -678,6 +728,8 @@ def _read_folder_game(path: Path, layout: Layout, card_path: str) -> Game:
         own_title=own_title,
         file_title=file_title,
         title_unknown=title_unknown,
+        menu_title=menu_name(path.name + ".x"),
+        other_titles=other_titles,
         note="Unpacked",
     )
 
@@ -685,12 +737,20 @@ def _read_folder_game(path: Path, layout: Layout, card_path: str) -> Game:
 def _read_nsp_game(host_path: Path, parts: list[_FileEntry], layout: Layout, card_path: str, *, xci: bool, name: str | None = None) -> Game:
     whole_name = name or host_path.name
     size = sum(part.size for part in parts)
-    file_title = plain_name(whole_name)
+    file_title = file_title_of(whole_name)
     title_id = ""
+    paths = [part.path for part in parts]
+    head = read_at(paths, 0, 0x104)
+    # (which of the two it is, its first bytes say: an ending may be wrong)
+    if _magic(head, 0x100, b"HEAD"):
+        xci = True
+    elif _magic(head, 0, b"PFS0"):
+        xci = False
     if not xci:
-        title_id = nsp_title_id([part.path for part in parts])
+        title_id = nsp_title_id(paths)
     if not title_id:
         title_id = id_in_name(whole_name)
+    own_title, publisher, version = ("", "", "") if xci else _console_facts(layout, title_id, size)
     note = "Game card dump (.xci)" if xci else "NSP archive"
     if len(parts) > 1:
         note += f" ({len(parts)} parts)"
@@ -698,11 +758,16 @@ def _read_nsp_game(host_path: Path, parts: list[_FileEntry], layout: Layout, car
         host_path=host_path,
         card_path=card_path,
         form="xci" if xci else "nsp",
-        title=file_title,
+        title=own_title or file_title,
         title_id=title_id,
+        publisher=publisher,
+        version=version,
         size=size,
-        parts=[part.path for part in parts],
+        parts=paths,
+        own_title=own_title,
         file_title=file_title,
+        title_unknown=not own_title and title_is_placeholder(file_title, title_id),
+        menu_title=menu_name(whole_name),
         note=note,
     )
 
@@ -713,8 +778,9 @@ def _entry_games(
     layout: Layout,
     emit: Callable[[Game], None],
     warnings: list[str],
+    depth: int = SEARCH_DEPTH,
 ) -> None:
-    """Turn one folder's files into games and NUP containers; recurse elsewhere."""
+    """Turn one folder's files into games and NUP containers; look ``depth`` folders further down."""
     files: list[_FileEntry] = []
     dirs: list[Path] = []
     for dirent in entries:
@@ -756,18 +822,17 @@ def _entry_games(
         part_candidates.setdefault(key, []).append((info, entry))
 
     def valid_run(items: list[tuple[_PartName, _FileEntry]]) -> list[tuple[_PartName, _FileEntry]] | None:
-        if not items or len(items) > MAX_PARTS:
-            return None
-        items = sorted(items, key=lambda pair: pair[0].index)
+        """The parts of one game: numbered one after the other from 0 or 1, two at least."""
+        items = sorted((pair for pair in items if pair[0].index < PART_INDEX_LIMIT), key=lambda pair: pair[0].index)
         indexes = [pair[0].index for pair in items]
         if len(set(indexes)) != len(indexes):
             return None  # e.g. Game.nup.1 and Game.nup.001 together
-        lowest = indexes[0]
-        if lowest > 1 or indexes[-1] >= PART_INDEX_LIMIT:
+        if not indexes or indexes[0] > 1:
             return None
-        if indexes != list(range(lowest, lowest + len(indexes))):
-            return None
-        return items
+        run = 1
+        while run < len(indexes) and indexes[run] == indexes[0] + run:
+            run += 1
+        return items[:run] if 2 <= run <= MAX_PARTS else None
 
     # Files are emitted for whole NSP/XCI, then grouped parts and NUP containers.
     for entry in whole_nsp:
@@ -779,15 +844,10 @@ def _entry_games(
     containers: list[_Container] = []
     for (kind, _stem_lower), raw_items in sorted(part_candidates.items()):
         items = valid_run(raw_items)
+        # Whole .nup files whose names merely look like parts' ("Some.Name.7.nup", "Some.Name.8.nup").
+        in_run = {entry.path for _, entry in items or ()}
+        whole_nup.extend(e for _, e in raw_items if e.path not in in_run and e.name.lower().endswith(".nup"))
         if items is None:
-            # A lone whole .nup whose name merely looks like a part ("Some.Name.8.nup").
-            if len(raw_items) == 1 and raw_items[0][1].name.lower().endswith(".nup"):
-                whole_nup.append(raw_items[0][1])
-            # A lone .nsp/.xci-looking part is not a container.
-            continue
-        if len(items) < 2:
-            if len(items) == 1 and items[0][1].name.lower().endswith(".nup"):
-                whole_nup.append(items[0][1])
             continue
         first_info, first_entry = items[0]
         stem = first_info.stem
@@ -811,7 +871,7 @@ def _entry_games(
             containers.append(_Container(
                 host_path=first_entry.path,
                 parts=part_files,
-                name=plain_name(label),
+                name=label,
                 called_nup=called,
             ))
 
@@ -819,7 +879,7 @@ def _entry_games(
         containers.append(_Container(
             host_path=entry.path,
             parts=[entry],
-            name=plain_name(entry.name),
+            name=entry.name,
             called_nup=True,
         ))
 
@@ -841,7 +901,7 @@ def _entry_games(
                 containers.append(_Container(
                     host_path=folder,
                     parts=part_files,
-                    name=plain_name(folder.name if folder.name.lower().endswith(".nup") else folder.name + ".nup"),
+                    name=folder.name if folder.name.lower().endswith(".nup") else folder.name + ".nup",
                     called_nup=folder.name.lower().endswith(".nup"),
                     nameless=True,
                 ))
@@ -852,13 +912,10 @@ def _entry_games(
         if not facts.container and not container.called_nup:
             continue  # Data files that merely look like parts.
         size = sum(part.size for part in container.parts)
-        file_title = container.name
-        title_id = facts.title_id
-        if not title_id and not container.nameless:
-            title_id = id_in_name(container.host_path.name)
-        if not title_id and container.nameless:
-            title_id = id_in_name(container.host_path.name)
-        title = facts.title or file_title
+        file_title = file_title_of(container.name)
+        title_id = facts.title_id or id_in_name(container.host_path.name)
+        own_title = "" if title_is_placeholder(facts.title, title_id) else facts.title
+        title = own_title or (facts.title if title_is_placeholder(file_title, title_id) else "") or file_title
         emit(Game(
             host_path=container.host_path,
             card_path=to_card_path(layout, container.host_path),
@@ -872,15 +929,18 @@ def _entry_games(
             icon=facts.icon,
             error="" if facts.container and not error else error,
             note="NUP archive" + (f" ({len(parts)} parts)" if len(parts) > 1 else ""),
-            own_title=facts.title,
+            own_title=own_title,
             file_title=file_title,
+            title_unknown=title_is_placeholder(title, title_id),
+            menu_title=facts.title or menu_name(container.name),
+            other_titles=facts.titles,
         ))
         if error and facts.container:
             warnings.append(f"{container.host_path.name}: {error}")
 
-    # Recurse into ordinary folders (never into the asset/engine folders).
+    # Look into ordinary folders (never into the asset/engine folders).
     if dirs:
-        _walk_dirs(dirs, layout, emit, warnings, SEARCH_DEPTH - 1)
+        _walk_dirs(dirs, layout, emit, warnings, depth)
 
 
 def _walk_dirs(
@@ -891,7 +951,10 @@ def _walk_dirs(
     depth: int,
 ) -> None:
     for folder in dirs:
-        if folder.name.startswith(".") or folder.name in _SKIP_DIRS:
+        if folder.name.startswith("."):
+            continue
+        # (nx2-flow's own folders, where it keeps them; a user's "Movies" folder of games is one of games)
+        if folder.name.lower() in _SKIP_DIRS and folder.parent == layout.data_dir:
             continue
         # Do not descend into the data folder when scanning a card root or a
         # plain folder that contains an nx2-flow directory.
@@ -911,7 +974,7 @@ def _walk_dirs(
         except OSError as exc:
             warnings.append(f"cannot read folder {folder}: {exc}")
             continue
-        _entry_games(folder, entries, layout, emit, warnings)
+        _entry_games(folder, entries, layout, emit, warnings, depth - 1)
 
 
 def _split_xci_cards(games: list[Game], layout: Layout) -> list[Game]:
@@ -945,8 +1008,9 @@ def _split_xci_cards(games: list[Game], layout: Layout) -> list[Game]:
                 size=game.size,
                 parts=list(game.parts),
                 note=game.note,
-                own_title=game.own_title,
+                own_title=name or game.own_title,
                 file_title=game.file_title,
+                menu_title=name or game.menu_title,
             )
             out.append(copy)
     return out
@@ -977,6 +1041,39 @@ def _dedupe_updates_and_dlc(games: list[Game]) -> list[Game]:
     return kept
 
 
+def _add_titles_around(games: list[Game], layout: Layout) -> None:
+    """Titles from beside a game: its own folder's name, and the name the user gave it in the menu."""
+    held: dict[Path, set[str]] = {}  # folder -> the games anywhere in it
+    for game in games:
+        # (a game, its update and its DLC differ in their last four digits)
+        ident = game.title_id[:12] if game.has_id else game.card_path
+        for folder in game.host_path.parents:
+            if folder == layout.games_dir:
+                break
+            held.setdefault(folder, set()).add(ident)
+    for game in games:
+        if game.form == "folder" and not game.title_unknown:
+            continue
+        for folder in game.host_path.parents:
+            if len(held.get(folder, ())) != 1:
+                break  # (the games folder itself, or a shelf of several games)
+            title = clean_title(folder.name)
+            if title_is_placeholder(title, game.title_id):
+                continue  # "Game/0100.../327680/00": on to the next one up
+            game.folder_title = title
+            if game.title_unknown:
+                game.title = title
+                # (an unpacked game's info.txt is still to be given its title)
+                game.title_unknown = game.form == "folder"
+            break
+
+    given = read_settings(layout.data_dir / "names.txt")
+    for game in games:
+        name = given.get(game.title_id, "") if game.has_id else given.get(game.card_path, "")
+        if name and name not in game.other_titles:
+            game.other_titles.append(name)
+
+
 def scan_games(layout: Layout) -> tuple[list[Game], list[str]]:
     """Scan ``layout.games_dir`` and return games plus non-fatal warnings."""
     games: list[Game] = []
@@ -998,5 +1095,6 @@ def scan_games(layout: Layout) -> tuple[list[Game], list[str]]:
 
     games = _split_xci_cards(games, layout)
     games = _dedupe_updates_and_dlc(games)
+    _add_titles_around(games, layout)
     games.sort(key=lambda g: (g.title.lower(), g.host_path.name.lower(), g.card_path))
     return games, warnings
