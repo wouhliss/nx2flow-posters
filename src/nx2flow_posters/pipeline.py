@@ -726,6 +726,12 @@ def _process_art(ctx: _Context, target: Target, result: TargetResult) -> None:
         # No key, or nothing there: Steam's portrait cover, then a poster made of the eShop's square one.
         if cover_bytes is None and load_steam() is not None:
             cover_bytes, _ = fetch_picture(ctx, steam_art.covers)  # type: ignore[union-attr]
+            if cover_bytes is not None:
+                try:
+                    cover_bytes = make_poster(cover_bytes)  # wider than a case: cropping it cuts logos
+                except ImageProblem as exc:
+                    result.errors.append(f"Steam cover: {exc}")
+                    cover_bytes = None
             if cover_bytes is not None and need_wrap_sgdb:
                 if logo_bytes is None:
                     logo_bytes, _ = fetch_picture(ctx, steam_art.logos)  # type: ignore[union-attr]

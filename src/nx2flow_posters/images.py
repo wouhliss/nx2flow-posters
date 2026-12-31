@@ -254,9 +254,9 @@ def make_front(source: bytes | str) -> bytes:
     return _encode_jpeg(face, 90)
 
 
-def make_poster(square: bytes | str) -> bytes:
-    """A 615x1000 cover made of a square picture, all of it kept, over a blurred copy of itself."""
-    image = flatten(_to_rgba(_open(square)), (0, 0, 0))
+def make_poster(picture: bytes | str) -> bytes:
+    """A 615x1000 cover made of a picture of another shape, all of it kept, over a blurred copy of itself."""
+    image = flatten(_to_rgba(_open(picture)), (0, 0, 0))
     small = cover_crop(image, FRONT_WIDTH // 4, FRONT_HEIGHT // 4).filter(ImageFilter.GaussianBlur(radius=8))
     poster = ImageEnhance.Brightness(small.resize((FRONT_WIDTH, FRONT_HEIGHT), _RESAMPLE)).enhance(0.6)
     face = fit_inside(image, FRONT_WIDTH, FRONT_HEIGHT)
