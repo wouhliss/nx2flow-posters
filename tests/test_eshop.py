@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from nx2flow_posters.eshop import EUROPE_URL, REGIONS, TITLEDB_URL, EshopCatalog, base_title_id, parse_titledb
+from nx2flow_posters.eshop import EUROPE_URL, REGIONS, TITLEDB_URL, EshopCatalog, base_title_id, listed_ids, parse_titledb
 from nx2flow_posters.http import NetworkError, Response
 from nx2flow_posters.pipeline import Reporter, run
 from nx2flow_posters.scanner import scan_games
@@ -205,3 +205,15 @@ def test_nintendo_of_europe_is_asked_once_when_down(tmp_path: Path):
     catalog = EshopCatalog(tmp_path, http)
     assert catalog.get(RESORT) is None and catalog.get("0100000000010000") is None
     assert sum("nintendo-europe" in url for url, _ in http.calls) == 1
+
+
+def test_a_switch_2_edition_is_listed_as_its_switch_game(tmp_path: Path):
+    kirby, edition = "01004d300c5ae000", "04004D300C5AE001"
+    assert listed_ids(edition) == ["04004d300c5ae000", kirby]
+    assert listed_ids(RESORT) == [RESORT]
+    http = FakeHttp({TITLEDB_URL.format(region="FR.fr"): _list(_entry(kirby, "Kirby et le monde oublié")),
+                     TITLEDB_URL.format(region="US.en"): _list(_entry(kirby, "Kirby and the Forgotten Land"))})
+    catalog = EshopCatalog(tmp_path, http, language="FR")
+    assert catalog.get(edition).name == "Kirby et le monde oublié"
+    assert catalog.english_name(edition) == "Kirby and the Forgotten Land"
+    assert not [url for url, _ in http.calls if "nintendo-europe" in url]

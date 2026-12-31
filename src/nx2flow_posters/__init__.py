@@ -4,5 +4,5 @@ from __future__ import annotations
 
 __all__ = ["__version__", "APP_NAME"]
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 APP_NAME = "nx2flow-posters"

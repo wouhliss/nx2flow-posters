@@ -65,3 +65,13 @@ def test_get_json_errors():
     with pytest.raises(NetworkError, match="HTTP 500"):
         client.get_json("https://example.test/j")
     assert quote("a b/c") == "a%20b%2Fc"
+
+
+def test_certificates_are_checked_against_the_computers_roots_and_the_one_windows_may_lack():
+    import ssl
+
+    from nx2flow_posters.certificates import STARFIELD_ROOT_G2, https_context
+
+    context = https_context()
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    assert ssl.PEM_cert_to_DER_cert(STARFIELD_ROOT_G2) in context.get_ca_certs(binary_form=True)
