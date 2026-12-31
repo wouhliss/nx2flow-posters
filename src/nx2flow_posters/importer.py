@@ -76,13 +76,21 @@ def picture_kind(width: int, height: int) -> str:
 
 
 def names_in(stem: str) -> list[str]:
-    """What game a picture's name may name: as it is, and without "nsw_", "_us_cover"..."""
+    """What game a picture's name may name: as it is, and with one more "nsw_", "_us", "_cover"... off each time.
+
+    Each step counts: "ns2_nintendo_switch_sports_resort_us" is Nintendo Switch Sports Resort's.
+    """
     name = " ".join(words(clean_title(stem)))
-    while _BEFORE_RE.search(name):
-        name = _BEFORE_RE.sub("", name)
-    while _AFTER_RE.search(name):
-        name = _AFTER_RE.sub("", name)
-    return [stem, name]
+    ends = [name]
+    while _AFTER_RE.search(ends[-1]):
+        ends.append(_AFTER_RE.sub("", ends[-1]))
+    found = [stem]
+    for name in ends:
+        found.append(name)
+        while _BEFORE_RE.search(name):
+            name = _BEFORE_RE.sub("", name)
+            found.append(name)
+    return list(dict.fromkeys(found))
 
 
 def plan_import(pictures: list[Path], library: list[LibraryGame]) -> ImportPlan:

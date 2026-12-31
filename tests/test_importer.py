@@ -18,6 +18,7 @@ def _library() -> list[LibraryGame]:
         LibraryGame("t", TENNIS, "", ["Mario Tennis Fever"]),
         LibraryGame("f", FRESH, "FRESH", ["Fresh Game"]),
         LibraryGame("2", "", "", ["Splatoon 2"]),
+        LibraryGame("s", "", "", ["Nintendo Switch Sports Resort"]),
     ]
 
 
@@ -38,6 +39,8 @@ def _save(folder: Path, name: str, width: int = 60, height: int = 98, colour=(20
     ("FRESH.jpg", "f"),
     ("Splatoon 2.jpg", "2"),
     ("Splatoon 3.jpg", ""),
+    ("ns2_nintendo_switch_sports_resort_us (1).jpg", "s"),
+    ("nintendo_switch_sports_resort.jpg", "s"),
     ("holiday.jpg", ""),
     ("0100000000001234.jpg", ""),
 ])
@@ -62,7 +65,7 @@ def test_shapes_and_several_pictures_of_a_game(tmp_path: Path):
 
 
 def test_names_and_the_tools_own_folders(tmp_path: Path):
-    assert names_in("nsw_us_box") == ["nsw_us_box", "us"]  # (never nothing)
+    assert "us" in names_in("nsw_us_box") and "" not in names_in("nsw_us_box")
     own = _save(tmp_path / "covers", "Own.jpg")
     theirs = _save(tmp_path / "more", "Theirs.jpg")
     assert find_pictures(tmp_path, leave_out=[own.parent]) == [theirs]
